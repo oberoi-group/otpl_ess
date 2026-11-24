@@ -647,6 +647,7 @@ def create_attendance_record(employee, date, status, late_entry, early_exit, wor
 
 		attendance.insert(ignore_permissions=True)
 		attendance.submit()
+		return attendance.name
 
 	except Exception as e:
 		traceback_msg = frappe.get_traceback()

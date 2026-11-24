@@ -24,7 +24,7 @@ from decimal import Decimal
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import cint, cstr, flt, getdate, get_last_day, get_datetime
+from frappe.utils import add_days, cint, cstr, flt, getdate, get_last_day, get_datetime
 
 from employee_self_service.employee_self_service.utils.daily_attendance import (
 	normalize_half_day_period,
@@ -367,6 +367,7 @@ class OTPLPayroll(Document):
 		# block cancelling the payroll itself.
 		self.ignore_linked_doctypes = ("Journal Entry", "Salary Payable Request", "GL Entry",
 		                               "OTPL TDS", "OTPL TDS Detail")
+		_restore_leave_balances(self)
 		_cancel_payroll_bookings(self)
 		_cancel_payroll_tds_entries(self)
 
@@ -2255,6 +2256,8 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 		"balance_cl": flt(balance_cl, 2),
 		# Work-on-holiday CL earned within the period (surfaced in the trace UI)
 		"cl_generated": flt(cl_generated, 2),
+		# Kept so cancelling the payroll can put the balance back exactly.
+		"opening_al": flt(al_balance, 2),
 		"closing_al": flt(closing_al, 2),
 		"payable_days": flt(payable_days, 2),
 		"salary_amount": flt(salary_amount, 2),
@@ -2384,6 +2387,52 @@ def _persist_leave_balances(doc):
 	frappe.db.commit()
 
 
+def _opening_al(row):
+	"""The AL balance a payroll row was calculated from.
+
+	Rows calculated before Opening AL was stored fall back to P + N - G, which
+	is exact except for Field staff who took leave (their unused rest was
+	forfeited, so only the part they used can be recovered).
+	"""
+	return flt(row.get("opening_al")) or max(
+		flt(row.get("closing_al")) + flt(row.get("adjusted_from_al")) - flt(row.get("al_generated")), 0)
+
+
+def _restore_leave_balances(doc):
+	"""Undo _persist_leave_balances on cancel: put each employee's AL back to
+	the opening this payroll was calculated from.
+
+	Only balances this payroll last wrote (as_on_date = its To Date) are
+	touched. If a later payroll has already rolled a balance on, restoring
+	would wipe out that payroll's closing, so the cancel is refused until the
+	later payroll is cancelled first.
+	"""
+	later, restore = [], []
+	for r in doc.employees:
+		bal = frappe.db.get_value("OTPL Employee Leave Balance", {"employee": r.employee},
+		                          ["name", "as_on_date"], as_dict=True)
+		if not bal or not bal.as_on_date:
+			continue
+		if getdate(bal.as_on_date) > getdate(doc.to_date):
+			later.append("{0} (balance as on {1})".format(r.employee, bal.as_on_date))
+		elif getdate(bal.as_on_date) == getdate(doc.to_date):
+			restore.append((bal.name, _opening_al(r)))
+
+	if later:
+		frappe.throw(
+			_("A later payroll has already carried these employees' AL forward. Cancel "
+			  "that payroll first, so this one can restore the AL it used:")
+			+ "<br><br>" + "<br>".join("• " + e for e in later),
+			title=_("AL Balance Already Rolled Forward"),
+		)
+
+	for name, opening in restore:
+		frappe.db.set_value("OTPL Employee Leave Balance", name, {
+			"al_balance": opening,
+			"as_on_date": add_days(doc.from_date, -1),
+		}, update_modified=True)
+
+
 # -----------------------------------------------------------------------------
 # Calculation trace (used by the "View Calculation" dialog in the UI)
 # -----------------------------------------------------------------------------
@@ -2497,6 +2546,33 @@ def get_calculation_trace(doc, employee):
 		payable_days_source=parent_id,
 	)
 
+	# A submitted payroll is history, not a forecast. Submitting it rolled each
+	# row's Closing AL into OTPL Employee Leave Balance (so the live "opening"
+	# is already next month's) and posted its own salary voucher into the
+	# payable ledger (so a live Col AD would include this payroll's own credit).
+	# Recomputing from today's data therefore disagrees with what was booked.
+	# Show the saved row instead, and restate the inputs the explanations quote
+	# so every line agrees with it.
+	saved = _saved_payroll_row(doc, employee)
+	live_drift = []
+	if saved:
+		for field in TRACE_SAVED_FIELDS:
+			live_val, saved_val = flt(row.get(field)), flt(saved.get(field))
+			if flt(live_val - saved_val, 2):
+				live_drift.append((field, live_val, saved_val))
+			# Counts (AL generated, absent days) print as whole numbers.
+			if isinstance(row.get(field), int) and saved_val.is_integer():
+				saved_val = int(saved_val)
+			row[field] = saved_val
+		emp["gross_salary"] = flt(saved.gross_salary)
+		emp["basic_salary"] = flt(saved.basic_salary)
+		advance = {"full": flt(saved.full_advance_adjustment),
+		           "part": flt(saved.part_advance_adjustment)}
+		# AD = payable balance - AB, so the balance the payroll saw is AD + AB.
+		payable_balance = flt(saved.expenses_balance) + flt(saved.part_advance_adjustment)
+		# O = opening CL + CL earned - M
+		cl_bal = flt(saved.balance_cl) - flt(row.get("cl_generated")) + flt(saved.adjusted_from_cl)
+
 	# --- Pretty-print helpers -------------------------------------------------
 	def _f(v):
 		return "{0:.2f}".format(flt(v))
@@ -2535,6 +2611,8 @@ def get_calculation_trace(doc, employee):
 
 	cl_balance = flt(cl_bal)
 	al_balance = flt(balance.get("al_balance") or balance.get("year_opening_al") or 0)
+	if saved:
+		al_balance = _opening_al(saved)
 	full_adv = flt(advance.get("full", 0.0))
 	part_adv = flt(advance.get("part", 0.0))
 
@@ -2573,7 +2651,17 @@ def get_calculation_trace(doc, employee):
 				 .format(_f(emp.get("min_wages")), _f(emp.get("max_wage_pf")), _f(emp.get("max_wage_esic")))),
 				("No Validation / Override Basic",
 				 "{0} / {1}".format(cint(emp.get("no_validation")), _f(emp.get("no_validation_base_salary")))),
-				("Opening AL (from OTPL Employee Leave Balance)",
+				("Opening AL (as at this payroll)",
+				 "{0}  —  {1}  (OTPL Employee Leave Balance now holds {2}: this payroll's closing, "
+				 "rolled forward on submit)"
+				 .format(_f(al_balance),
+				         "saved on the payroll row" if flt(saved.get("opening_al")) else
+				         "Closing AL + Adjusted from AL − AL Generated{0}".format(
+				             "; Field staff forfeited the unused rest, so the true opening may "
+				             "have been higher" if (is_field_al and (full_leave_dates or half_leave_dates))
+				             else ""),
+				         _f(balance.get("al_balance") or 0))
+				 if saved else
 				 "al_balance={0} | year_opening_al={1} | effective opening={2}"
 				 .format(_f(balance.get("al_balance") or 0),
 				         _f(balance.get("year_opening_al") or 0),
@@ -2807,7 +2895,63 @@ def get_calculation_trace(doc, employee):
 			],
 		},
 	]
+
+	if saved:
+		steps.insert(0, {
+			"section": "Basis",
+			"items": [(
+				"Values shown",
+				"Saved on {0} (submitted) — the amounts the journal entries were booked from. "
+				"Attendance and leave counts below are read live and only explain them."
+				.format(doc.get("name")),
+			)],
+		})
+		if live_drift:
+			steps.append({
+				"section": "Recalculating today would give (for information only)",
+				"items": [
+					("({0})".format(f), "{0}  (saved {1})".format(_f(live), _f(sv)))
+					for f, live, sv in live_drift
+				] + [(
+					"Why",
+					"Expected after submit: the AL balance was rolled forward and this "
+					"payroll's own voucher is now in the payable ledger. Any other "
+					"difference means attendance, leave, salary or advances were "
+					"changed after this payroll was submitted.",
+				)],
+			})
 	return {"steps": steps}
+
+
+# Saved OTPL Payroll Detail columns the trace reports for a submitted payroll.
+TRACE_SAVED_FIELDS = (
+	"al_generated", "days_worked", "work_on_holiday", "extra_late_half_days",
+	"late_deduction_days", "absent_no_info_days", "adjusted_from_cl",
+	"adjusted_from_al", "balance_cl", "closing_al", "payable_days",
+	"salary_amount", "working_hours", "ot_hra_petrol", "incentive",
+	"total_salary_due", "pf_employee_share", "esic_employee_share", "tds",
+	"pf_employer_share", "esic_employer_share", "full_advance_adjustment",
+	"part_advance_adjustment", "net_amount_payable", "expenses_balance",
+	"tada_amount", "hra_amount", "conveyance_amount", "telephone_amount",
+	"extra_allowance", "net_amount_to_pay",
+)
+
+
+def _saved_payroll_row(doc, employee):
+	"""The employee's saved row on a submitted (or cancelled) OTPL Payroll, else
+	None - a draft keeps the live recalculation, which previews Calculate."""
+	name = doc.get("name")
+	if not name or not frappe.db.exists("OTPL Payroll", name):
+		return None
+	if cint(frappe.db.get_value("OTPL Payroll", name, "docstatus")) < 1:
+		return None
+	rows = frappe.get_all(
+		"OTPL Payroll Detail",
+		filters={"parenttype": "OTPL Payroll", "parent": name, "employee": employee},
+		fields=["*"],
+		limit=1,
+	)
+	return rows[0] if rows else None
 
 
 # -----------------------------------------------------------------------------
