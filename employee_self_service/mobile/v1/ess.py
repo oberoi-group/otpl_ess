@@ -1305,6 +1305,19 @@ def create_employee_log(
 
         order = emp_data.get("sales_order") or None
 
+        # Nearby TL picked in the app: take the order from that TL, not the
+        # employee's old one (update_reports_to below moves the employee over).
+        tl_order = None
+        if report_to:
+            if frappe.utils.cint(external):
+                tl_order = frappe.db.get_value("Employee Pull", report_to, "sales_order")
+            else:
+                tl = frappe.db.get_value("Employee", report_to,
+                    ["sales_order", "external_sales_order", "external_order"], as_dict=True) or {}
+                tl_order = tl.get("external_order") if tl.get("external_sales_order") else tl.get("sales_order")
+            if tl_order:
+                order = tl_order if frappe.db.exists("Sales Order", tl_order) else None
+
         log_doc = frappe.get_doc(
             dict(
                 doctype="Employee Checkin",
@@ -1321,7 +1334,10 @@ def create_employee_log(
                 approval_required = approval_required,
                 created_by_manager = 1 if employee else 0
             )
-        ).insert(ignore_permissions=True)
+        )
+        # Selected TL has an order: skip the "order not allocated" check
+        log_doc.flags.nearby_team_leader_order = tl_order
+        log_doc.insert(ignore_permissions=True)
         # update_shift_last_sync(emp_data)
 
         if "file" in frappe.request.files:

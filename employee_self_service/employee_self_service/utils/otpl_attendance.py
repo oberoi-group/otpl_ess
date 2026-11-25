@@ -554,6 +554,8 @@ def validate_site_checkin_has_order(doc):
         return
     if doc.get("order") or doc.get("sales_order"):
         return
+    if doc.flags.get("nearby_team_leader_order"):
+        return
     if doc.get("checkin_type") == "Travelling":
         return
     from employee_self_service.employee_self_service.doctype.travel_request.travel_request import (
