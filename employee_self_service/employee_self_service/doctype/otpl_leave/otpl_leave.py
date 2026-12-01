@@ -765,6 +765,15 @@ class OTPLLeave(Document):
 				consider_all_leaves_in_the_allocation_period=True
 			) or 0)
 
+		# Business Line AL Rule employees (outside Site) use AL BEFORE CL. A full
+		# day AL can cover is booked as Leave Without Pay — payroll then pays it
+		# from AL (Col N) — so CL is only drawn for the days AL cannot cover.
+		from employee_self_service.employee_self_service.utils.al_policy import (
+			al_available_for_booking, is_al_rule_employee,
+		)
+		al_remaining = (al_available_for_booking(self.employee)
+		                if is_al_rule_employee(self.employee) else 0.0)
+
 		month_cl_used = {}
 
 		def _day_weight(d):
@@ -781,7 +790,12 @@ class OTPLLeave(Document):
 				month_cl_used[mkey] = self._casual_leave_days_in_month(d)
 
 			weight = _day_weight(d)
-			if (MONTHLY_CL_CAP - month_cl_used[mkey]) >= weight and annual_cl_remaining >= weight:
+			if weight == 1.0 and al_remaining >= 1.0:
+				# Paid from AL in payroll. Only whole days: payroll never pays a
+				# half-day leave from AL or CL (Col K deducts it either way).
+				dtype = lwp
+				al_remaining -= 1.0
+			elif (MONTHLY_CL_CAP - month_cl_used[mkey]) >= weight and annual_cl_remaining >= weight:
 				dtype = casual_leave
 				month_cl_used[mkey] += weight
 				annual_cl_remaining -= weight

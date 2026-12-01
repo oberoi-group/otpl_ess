@@ -26,6 +26,8 @@
   "balance_cl",
   "opening_al",
   "closing_al",
+  "al_mode",
+  "al_generated_on",
   "payable_days",
   "salary_amount",
   "working_hours",
@@ -53,54 +55,335 @@
   "work_on_holiday"
  ],
  "fields": [
-  {"fieldname": "employee", "fieldtype": "Link", "label": "Employee", "options": "Employee", "in_list_view": 1, "reqd": 1, "columns": 1},
-  {"fieldname": "employee_name", "fieldtype": "Data", "label": "Employees Name", "in_list_view": 1, "read_only": 1, "columns": 2},
-  {"fieldname": "sales_order", "fieldtype": "Link", "label": "Sales Order", "options": "Sales Order", "in_list_view": 1, "read_only": 1, "columns": 1},
-  {"fieldname": "business_line", "fieldtype": "Data", "label": "Business", "read_only": 1},
-  {"fieldname": "uan_no", "fieldtype": "Data", "label": "UAN No.", "read_only": 1},
-  {"fieldname": "esic_no", "fieldtype": "Data", "label": "ESIC No.", "read_only": 1},
-  {"fieldname": "gross_salary", "fieldtype": "Currency", "label": "Rate of Wages", "read_only": 1},
-  {"fieldname": "basic_salary", "fieldtype": "Currency", "label": "Basic Salary", "read_only": 1, "hidden": 1},
-  {"fieldname": "al_generated", "fieldtype": "Float", "label": "No. of AL Generated", "read_only": 1, "precision": "2"},
-  {"fieldname": "days_worked", "fieldtype": "Float", "label": "No. of days (Worked/Holidays/Leave Adjustment)", "read_only": 1, "precision": "2", "columns": 1},
-  {"fieldname": "work_on_holiday", "fieldtype": "Float", "label": "Work on Holiday (CL given)", "read_only": 1, "precision": "2"},
-  {"fieldname": "late_count", "fieldtype": "Int", "label": "No. of Late Marked (L)", "read_only": 1},
-  {"fieldname": "approved_half_days", "fieldtype": "Int", "label": "Approved Half Days (Leave)", "read_only": 1, "hidden": 1},
-  {"fieldname": "extra_late_half_days", "fieldtype": "Float", "label": "Half Days due to Late Entry / Early Exit", "read_only": 1, "precision": "2"},
-  {"fieldname": "short_leaves_count", "fieldtype": "Int", "label": "No. of Short Leaves", "read_only": 1, "hidden": 1},
-  {"fieldname": "late_deduction_days", "fieldtype": "Float", "label": "Deduction in days due to Late and Extra Late", "read_only": 1, "precision": "2"},
-  {"fieldname": "absent_no_info_days", "fieldtype": "Float", "label": "Absent w/o Info", "read_only": 1, "precision": "2"},
-  {"fieldname": "adjusted_from_cl", "fieldtype": "Float", "label": "Adjusted From CL", "read_only": 1, "precision": "2"},
-  {"fieldname": "adjusted_from_al", "fieldtype": "Float", "label": "Adjusted From AL", "read_only": 1, "precision": "2"},
-  {"fieldname": "balance_cl", "fieldtype": "Float", "label": "BALANCE CL", "read_only": 1, "precision": "2"},
-  {"fieldname": "opening_al", "fieldtype": "Float", "label": "Opening AL", "read_only": 1, "precision": "2", "description": "AL balance this row was calculated from; put back into OTPL Employee Leave Balance if the payroll is cancelled."},
-  {"fieldname": "closing_al", "fieldtype": "Float", "label": "Closing AL", "read_only": 1, "precision": "2"},
-  {"fieldname": "payable_days", "fieldtype": "Float", "label": "Total Payable days", "read_only": 1, "precision": "2", "in_list_view": 1, "columns": 1},
-  {"fieldname": "salary_amount", "fieldtype": "Currency", "label": "Salary amount as per total Payable days", "read_only": 1, "in_list_view": 1, "columns": 1},
-  {"fieldname": "working_hours", "fieldtype": "Float", "label": "Total Working Hours", "read_only": 1, "precision": "2", "hidden": 1},
-  {"fieldname": "ot_hra_petrol", "fieldtype": "Currency", "label": "OT Wages/HRA/Petrol", "read_only": 1},
-  {"fieldname": "incentive", "fieldtype": "Currency", "label": "Incentive", "read_only": 1},
-  {"fieldname": "total_salary_due", "fieldtype": "Currency", "label": "Total Salary Due Amount", "read_only": 1},
-  {"fieldname": "pf_employee_share", "fieldtype": "Currency", "label": "PF EMPLOYEE SHARE", "read_only": 1},
-  {"fieldname": "esic_employee_share", "fieldtype": "Currency", "label": "ESIC EMPLOYEE SHARE", "read_only": 1},
-  {"fieldname": "tds", "fieldtype": "Currency", "label": "TDS", "read_only": 1},
-  {"fieldname": "pf_employer_share", "fieldtype": "Currency", "label": "PF EMPLOYEER SHARE", "read_only": 1},
-  {"fieldname": "esic_employer_share", "fieldtype": "Currency", "label": "ESIC EMPLOYEER SHARE", "read_only": 1},
-  {"fieldname": "full_advance_adjustment", "fieldtype": "Currency", "label": "Full Advance Salary Adjustment"},
-  {"fieldname": "part_advance_adjustment", "fieldtype": "Currency", "label": "Part Advance Salary Adjustment"},
-  {"fieldname": "net_amount_payable", "fieldtype": "Currency", "label": "Net Amount Payable", "read_only": 1, "in_list_view": 1, "columns": 1},
-  {"fieldname": "expenses_balance", "fieldtype": "Currency", "label": "EXPENSES (+/-) Balance as per Payroll Payable ledger"},
-  {"fieldname": "tada_amount", "fieldtype": "Currency", "label": "TADA", "read_only": 1, "hidden": 1},
-  {"fieldname": "hra_amount", "fieldtype": "Currency", "label": "HRA", "read_only": 1, "hidden": 1},
-  {"fieldname": "conveyance_amount", "fieldtype": "Currency", "label": "Conveyance", "read_only": 1, "hidden": 1},
-  {"fieldname": "telephone_amount", "fieldtype": "Currency", "label": "Telephone Allowance", "read_only": 1, "hidden": 1},
-  {"fieldname": "extra_allowance", "fieldtype": "Currency", "label": "Extra Allowance (TADA + HRA + Conv + Tel)", "read_only": 1},
-  {"fieldname": "net_amount_to_pay", "fieldtype": "Currency", "label": "Net Amount to Pay against Salary considering expenses", "read_only": 1},
-  {"fieldname": "staff_type", "fieldtype": "Data", "label": "Staff Type", "read_only": 1, "hidden": 1},
-  {"fieldname": "location", "fieldtype": "Data", "label": "Location", "read_only": 1, "hidden": 1},
-  {"fieldname": "department", "fieldtype": "Data", "label": "Department", "read_only": 1, "hidden": 1}
+  {
+   "fieldname": "employee",
+   "fieldtype": "Link",
+   "label": "Employee",
+   "options": "Employee",
+   "in_list_view": 1,
+   "reqd": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "employee_name",
+   "fieldtype": "Data",
+   "label": "Employees Name",
+   "in_list_view": 1,
+   "read_only": 1,
+   "columns": 2
+  },
+  {
+   "fieldname": "sales_order",
+   "fieldtype": "Link",
+   "label": "Sales Order",
+   "options": "Sales Order",
+   "in_list_view": 1,
+   "read_only": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "business_line",
+   "fieldtype": "Data",
+   "label": "Business",
+   "read_only": 1
+  },
+  {
+   "fieldname": "uan_no",
+   "fieldtype": "Data",
+   "label": "UAN No.",
+   "read_only": 1
+  },
+  {
+   "fieldname": "esic_no",
+   "fieldtype": "Data",
+   "label": "ESIC No.",
+   "read_only": 1
+  },
+  {
+   "fieldname": "gross_salary",
+   "fieldtype": "Currency",
+   "label": "Rate of Wages",
+   "read_only": 1
+  },
+  {
+   "fieldname": "basic_salary",
+   "fieldtype": "Currency",
+   "label": "Basic Salary",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "al_generated",
+   "fieldtype": "Float",
+   "label": "No. of AL Generated",
+   "read_only": 1,
+   "precision": "2"
+  },
+  {
+   "fieldname": "days_worked",
+   "fieldtype": "Float",
+   "label": "No. of days (Worked/Holidays/Leave Adjustment)",
+   "read_only": 1,
+   "precision": "2",
+   "columns": 1
+  },
+  {
+   "fieldname": "work_on_holiday",
+   "fieldtype": "Float",
+   "label": "Work on Holiday (CL given)",
+   "read_only": 1,
+   "precision": "2"
+  },
+  {
+   "fieldname": "late_count",
+   "fieldtype": "Int",
+   "label": "No. of Late Marked (L)",
+   "read_only": 1
+  },
+  {
+   "fieldname": "approved_half_days",
+   "fieldtype": "Int",
+   "label": "Approved Half Days (Leave)",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "extra_late_half_days",
+   "fieldtype": "Float",
+   "label": "Half Days due to Late Entry / Early Exit",
+   "read_only": 1,
+   "precision": "2"
+  },
+  {
+   "fieldname": "short_leaves_count",
+   "fieldtype": "Int",
+   "label": "No. of Short Leaves",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "late_deduction_days",
+   "fieldtype": "Float",
+   "label": "Deduction in days due to Late and Extra Late",
+   "read_only": 1,
+   "precision": "2"
+  },
+  {
+   "fieldname": "absent_no_info_days",
+   "fieldtype": "Float",
+   "label": "Absent w/o Info",
+   "read_only": 1,
+   "precision": "2"
+  },
+  {
+   "fieldname": "adjusted_from_cl",
+   "fieldtype": "Float",
+   "label": "Adjusted From CL",
+   "read_only": 1,
+   "precision": "2"
+  },
+  {
+   "fieldname": "adjusted_from_al",
+   "fieldtype": "Float",
+   "label": "Adjusted From AL",
+   "read_only": 1,
+   "precision": "2"
+  },
+  {
+   "fieldname": "balance_cl",
+   "fieldtype": "Float",
+   "label": "BALANCE CL",
+   "read_only": 1,
+   "precision": "2"
+  },
+  {
+   "fieldname": "opening_al",
+   "fieldtype": "Float",
+   "label": "Opening AL",
+   "read_only": 1,
+   "precision": "2",
+   "description": "AL balance this row was calculated from; put back into OTPL Employee Leave Balance if the payroll is cancelled."
+  },
+  {
+   "fieldname": "closing_al",
+   "fieldtype": "Float",
+   "label": "Closing AL",
+   "read_only": 1,
+   "precision": "2"
+  },
+  {
+   "fieldname": "al_mode",
+   "fieldtype": "Data",
+   "label": "AL Rule",
+   "read_only": 1,
+   "description": "Why AL applies: Worker@Site (Business Line AL Eligible), Field, or Business Line AL Rule. Blank = no AL."
+  },
+  {
+   "fieldname": "al_generated_on",
+   "fieldtype": "Small Text",
+   "label": "AL Generated On",
+   "read_only": 1,
+   "description": "Holidays that generated AL in this period (½ = half day)."
+  },
+  {
+   "fieldname": "payable_days",
+   "fieldtype": "Float",
+   "label": "Total Payable days",
+   "read_only": 1,
+   "precision": "2",
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "salary_amount",
+   "fieldtype": "Currency",
+   "label": "Salary amount as per total Payable days",
+   "read_only": 1,
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "working_hours",
+   "fieldtype": "Float",
+   "label": "Total Working Hours",
+   "read_only": 1,
+   "precision": "2",
+   "hidden": 1
+  },
+  {
+   "fieldname": "ot_hra_petrol",
+   "fieldtype": "Currency",
+   "label": "OT Wages/HRA/Petrol",
+   "read_only": 1
+  },
+  {
+   "fieldname": "incentive",
+   "fieldtype": "Currency",
+   "label": "Incentive",
+   "read_only": 1
+  },
+  {
+   "fieldname": "total_salary_due",
+   "fieldtype": "Currency",
+   "label": "Total Salary Due Amount",
+   "read_only": 1
+  },
+  {
+   "fieldname": "pf_employee_share",
+   "fieldtype": "Currency",
+   "label": "PF EMPLOYEE SHARE",
+   "read_only": 1
+  },
+  {
+   "fieldname": "esic_employee_share",
+   "fieldtype": "Currency",
+   "label": "ESIC EMPLOYEE SHARE",
+   "read_only": 1
+  },
+  {
+   "fieldname": "tds",
+   "fieldtype": "Currency",
+   "label": "TDS",
+   "read_only": 1
+  },
+  {
+   "fieldname": "pf_employer_share",
+   "fieldtype": "Currency",
+   "label": "PF EMPLOYEER SHARE",
+   "read_only": 1
+  },
+  {
+   "fieldname": "esic_employer_share",
+   "fieldtype": "Currency",
+   "label": "ESIC EMPLOYEER SHARE",
+   "read_only": 1
+  },
+  {
+   "fieldname": "full_advance_adjustment",
+   "fieldtype": "Currency",
+   "label": "Full Advance Salary Adjustment"
+  },
+  {
+   "fieldname": "part_advance_adjustment",
+   "fieldtype": "Currency",
+   "label": "Part Advance Salary Adjustment"
+  },
+  {
+   "fieldname": "net_amount_payable",
+   "fieldtype": "Currency",
+   "label": "Net Amount Payable",
+   "read_only": 1,
+   "in_list_view": 1,
+   "columns": 1
+  },
+  {
+   "fieldname": "expenses_balance",
+   "fieldtype": "Currency",
+   "label": "EXPENSES (+/-) Balance as per Payroll Payable ledger"
+  },
+  {
+   "fieldname": "tada_amount",
+   "fieldtype": "Currency",
+   "label": "TADA",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "hra_amount",
+   "fieldtype": "Currency",
+   "label": "HRA",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "conveyance_amount",
+   "fieldtype": "Currency",
+   "label": "Conveyance",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "telephone_amount",
+   "fieldtype": "Currency",
+   "label": "Telephone Allowance",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "extra_allowance",
+   "fieldtype": "Currency",
+   "label": "Extra Allowance (TADA + HRA + Conv + Tel)",
+   "read_only": 1
+  },
+  {
+   "fieldname": "net_amount_to_pay",
+   "fieldtype": "Currency",
+   "label": "Net Amount to Pay against Salary considering expenses",
+   "read_only": 1
+  },
+  {
+   "fieldname": "staff_type",
+   "fieldtype": "Data",
+   "label": "Staff Type",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "location",
+   "fieldtype": "Data",
+   "label": "Location",
+   "read_only": 1,
+   "hidden": 1
+  },
+  {
+   "fieldname": "department",
+   "fieldtype": "Data",
+   "label": "Department",
+   "read_only": 1,
+   "hidden": 1
+  }
  ],
- "modified": "2026-11-18 12:00:00",
+ "modified": "2026-12-01 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Employee Self Service",
  "name": "OTPL Payroll Detail",

@@ -3,6 +3,9 @@
 # For license information, please see license.txt
 """Work-on-holiday CL credit.
 
+Employees covered by a Business Line AL Rule (utils/al_policy.py) are skipped:
+they earn AL for the worked holiday in payroll instead.
+
 When an eligible employee is Present (full day) or Half Day on a QUALIFYING
 holiday, that day is credited to their Casual Leave balance: +1 for a full day,
 +0.5 for a half day. The holiday must pass the same qualifying rule payroll uses
@@ -137,6 +140,12 @@ def reevaluate_holiday_credit(employee, date):
 	locked first, serialising every reconciliation for this employee until the
 	caller commits."""
 	date = getdate(date)
+	if _earns_al_instead(employee):
+		# Business Line AL Rule: this employee earns AL (in payroll) for a worked
+		# holiday, not CL. Credits granted before the rule was set are left as
+		# they are — neither re-granted nor reverted — and payroll gives no AL
+		# for a holiday that already holds one.
+		return None
 	_lock_employee(employee)
 	desired = _holiday_credit_amount(employee, date)
 	active = _active_credit(employee, date)
@@ -151,6 +160,13 @@ def reevaluate_holiday_credit(employee, date):
 		_revert_credit(active, employee, date)
 		return "adjusted" if _grant_credit(employee, date, desired) else "reverted"
 	return None
+
+
+def _earns_al_instead(employee):
+	"""True when a Business Line AL Rule gives this employee AL in place of the
+	work-on-holiday CL (see utils/al_policy.py)."""
+	from employee_self_service.employee_self_service.utils.al_policy import is_al_rule_employee
+	return is_al_rule_employee(employee)
 
 
 def _lock_employee(employee):
@@ -510,6 +526,8 @@ def on_attendance_change(doc, method=None):
 		"Employee", employee, ["staff_type", "holiday_list", "company"], as_dict=True,
 	)
 	if not emp or emp.staff_type in EXCLUDED_STAFF_TYPES:
+		return
+	if _earns_al_instead(employee):
 		return
 	holiday_list = emp.holiday_list or _default_holiday_list(emp.company)
 	if not holiday_list:

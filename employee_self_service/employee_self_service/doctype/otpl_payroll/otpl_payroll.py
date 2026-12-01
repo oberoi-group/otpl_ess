@@ -33,6 +33,7 @@ from employee_self_service.employee_self_service.doctype.otpl_tds.otpl_tds impor
 from employee_self_service.employee_self_service.utils.travelling_cl_credit import (
 	CL_ENCASHMENT_ONLY_STAFF_TYPES,
 )
+from employee_self_service.employee_self_service.utils import al_policy
 
 
 # Constants from the salary spec
@@ -657,6 +658,8 @@ def calculate_payroll(doc):
 	payable_balance_map = _fetch_payroll_payable_balance(all_ids, to_date)
 	al_eligible_emps = _fetch_al_eligible_employees(all_ids)
 	al_eligible_bls = _fetch_al_eligible_business_lines()
+	al_rule_emps = _fetch_al_rule_employees(all_emps)
+	cl_credited_map = _fetch_cl_credited_holidays(all_ids, from_date, to_date)
 
 	# Memoize payable_days when an out-of-batch parent (or any parent) is
 	# referenced via dummy_employee, so we never recompute it.
@@ -688,6 +691,8 @@ def calculate_payroll(doc):
 			advance=advance_map.get(emp_id, {"full": 0.0, "part": 0.0}),
 			payable_balance=payable_balance_map.get(emp_id, 0.0),
 			al_eligible=(emp_id in al_eligible_emps and emp_data.get("business_line") in al_eligible_bls),
+			al_rule=(emp_id in al_rule_emps),
+			cl_credited_holidays=cl_credited_map.get(emp_id, set()),
 		)
 		payable_days_cache[emp_id] = parent_row["payable_days"]
 		return parent_row["payable_days"]
@@ -722,6 +727,8 @@ def calculate_payroll(doc):
 				advance=advance_map.get(eid, {"full": 0.0, "part": 0.0}),
 				payable_balance=payable_balance_map.get(eid, 0.0),
 				al_eligible=(eid in al_eligible_emps and (emp.get("business_line") in al_eligible_bls)),
+				al_rule=(eid in al_rule_emps),
+				cl_credited_holidays=cl_credited_map.get(eid, set()),
 				payable_days_override=override,
 				payable_days_source=parent_of.get(eid),
 			)
@@ -1499,6 +1506,38 @@ def _fetch_al_eligible_business_lines():
 	return {r[0] for r in rows}
 
 
+def _fetch_al_rule_employees(emps):
+	"""Employees outside Site (other than Field staff) whose Business Line +
+	Location + Staff Type match a row of the Business Line's AL Rules table.
+	They earn AL instead of work-on-holiday CL. See utils/al_policy.py."""
+	rules = al_policy.get_al_rules()
+	if not rules:
+		return set()
+	return {
+		e["employee"] for e in emps
+		if al_policy.matches_al_rule(e.get("business_line"), e.get("location"),
+		                             e.get("staff_type"), rules)
+	}
+
+
+def _fetch_cl_credited_holidays(emp_ids, from_date, to_date):
+	"""Holidays in the period that already earned a live work-on-holiday CL
+	credit, per employee. A rule-AL employee must not earn AL for the same
+	holiday too (credits granted before their AL rule was set stay as CL)."""
+	out = defaultdict(set)
+	if not emp_ids or not frappe.db.table_exists("Travelling CL Holiday Credit"):
+		return out
+	rows = frappe.db.sql(
+		"""SELECT employee, holiday_date FROM `tabTravelling CL Holiday Credit`
+		   WHERE employee IN %(emps)s AND status != 'Reverted'
+		     AND holiday_date BETWEEN %(f)s AND %(t)s""",
+		{"emps": tuple(emp_ids), "f": from_date, "t": to_date},
+	)
+	for emp, d in rows:
+		out[emp].add(getdate(d))
+	return out
+
+
 # -----------------------------------------------------------------------------
 # Per-employee calculation
 # -----------------------------------------------------------------------------
@@ -1709,7 +1748,9 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
                         lookbehind_presentish=None,
                         lwp_dates=None,
                         neighbour_holidays=None,
-                        travelling_dates=None):
+                        travelling_dates=None,
+                        al_rule=False,
+                        cl_credited_holidays=None):
 	gross = flt(emp.get("gross_salary"))
 	basic = flt(emp.get("basic_salary"))
 	staff_type = emp.get("staff_type")
@@ -1734,6 +1775,20 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	# Balance row or AL-eligible Business Line is required — the row is created on
 	# submit if missing.
 	field_al_enabled = (staff_type == "Field")
+
+	# Outside Site, every other staff type earns AL when the employee's Business
+	# Line + Location + Staff Type match a row of that Business Line's AL Rules
+	# (utils/al_policy.py). Such an employee earns AL — not work-on-holiday CL —
+	# for a worked qualifying holiday, and leave is paid from AL first, then CL.
+	rule_al_enabled = bool(al_rule) and location != "Site" and not field_al_enabled
+	if is_worker_site and al_enabled:
+		al_mode = "Worker@Site"
+	elif field_al_enabled:
+		al_mode = "Field"
+	elif rule_al_enabled:
+		al_mode = "Business Line AL Rule"
+	else:
+		al_mode = ""
 
 	# CL is never used to pay approved leave for Workers (any location) or Field
 	# staff. Their CL is an opening balance carried to year end and encashed, so
@@ -1861,6 +1916,22 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	# for Worker@Site on an AL-eligible business line, and for Field staff.
 	al_holiday_dates = qualifying_holiday_dates - absent_dates
 	al_generated = len(al_holiday_dates) if (al_enabled or field_al_enabled) else 0
+	al_half_dates = set()
+	if rule_al_enabled:
+		# Business Line AL Rule: AL replaces the work-on-holiday CL credit, on the
+		# same terms — a qualifying holiday actually WORKED earns 1 (Present) or
+		# 0.5 (Half Day). A holiday that already earned CL (credited before the
+		# rule was set) does not earn AL as well.
+		credited = cl_credited_holidays or set()
+		al_holiday_dates = (present_dates & qualifying_holiday_dates) - credited
+		al_half_dates = (half_day_dates & qualifying_holiday_dates) - credited - al_holiday_dates
+		al_generated = len(al_holiday_dates) + 0.5 * len(al_half_dates)
+	if not al_mode:
+		al_holiday_dates = set()
+	al_generated_on = ", ".join(
+		[d.strftime("%d-%b-%Y") for d in sorted(al_holiday_dates)]
+		+ [d.strftime("%d-%b-%Y") + " (½)" for d in sorted(al_half_dates)]
+	) if al_generated else ""
 
 	# ---- Col H: Days Worked (Worked / Holidays / Leave Adjustment) -----------
 	# Half days count as a full present day here (obs #5); the 0.5-day salary
@@ -1989,7 +2060,7 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	# earned by working a Sunday must be usable for leave taken in the same month.
 	if al_enabled:
 		effective_al = al_balance
-	elif field_al_enabled:
+	elif field_al_enabled or rule_al_enabled:
 		effective_al = al_balance + al_generated
 	else:
 		effective_al = 0
@@ -2002,7 +2073,18 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	al_adjustable_leaves = len(full_leave_dates) if (al_enabled or field_al_enabled) else adjusted_leaves
 
 	# Col N: Adjusted from AL
-	if al_enabled or field_al_enabled:
+	if rule_al_enabled:
+		# AL first, then CL. OTPL Leave already applied that order when it booked
+		# the leave: the days AL could cover went in as Leave Without Pay, and only
+		# the rest drew Casual Leave (still capped at 2 a month). So CL pays exactly
+		# the days booked as CL — that keeps the CL ledger and Col M in step — and
+		# AL pays every other full-day leave it can, including days booked as LWP
+		# because AL earned during this period was not yet known at booking time.
+		cl_booked = adjusted_leaves if cl_adjustable else 0
+		adj_cl = min(cl_booked, max(cl_available, 0))
+		adj_al = min(max(effective_al, 0), max(len(full_leave_dates) - adj_cl, 0))
+		closing_al = effective_al - adj_al
+	elif al_enabled or field_al_enabled:
 		adj_al = (al_adjustable_leaves if effective_al >= al_adjustable_leaves
 		          else effective_al)
 		if field_al_enabled:
@@ -2019,7 +2101,9 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 
 	# Col M: Adjusted from CL — whatever AL did not already cover.
 	al_used_against_leave = adj_al if (al_enabled or field_al_enabled) else effective_al
-	if not cl_adjustable:
+	if rule_al_enabled:
+		pass   # adj_cl already set alongside adj_al above
+	elif not cl_adjustable:
 		# CL is kept for year-end encashment, never spent on leave.
 		adj_cl = 0
 	elif adjusted_leaves > al_used_against_leave:
@@ -2259,6 +2343,8 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 		# Kept so cancelling the payroll can put the balance back exactly.
 		"opening_al": flt(al_balance, 2),
 		"closing_al": flt(closing_al, 2),
+		"al_mode": al_mode,
+		"al_generated_on": al_generated_on,
 		"payable_days": flt(payable_days, 2),
 		"salary_amount": flt(salary_amount, 2),
 		"working_hours": flt(working_hours, 2),
@@ -2350,7 +2436,8 @@ def _set_totals(doc):
 
 
 def _persist_leave_balances(doc):
-	"""Roll the row's closing AL into OTPL Employee Leave Balance.
+	"""Roll the row's closing AL into OTPL Employee Leave Balance, and write
+	the movements to the AL ledger (OTPL AL Ledger Entry).
 
 	Only AL-eligible employees (i.e. those that already have an entry in
 	OTPL Employee Leave Balance) get updated; CL is tracked by Frappe's
@@ -2361,10 +2448,10 @@ def _persist_leave_balances(doc):
 			"OTPL Employee Leave Balance", {"employee": r.employee}, "name"
 		)
 		if not bal_name:
-			# Field staff earn AL without being seeded in this table, so create the
-			# row on first submit — otherwise their closing AL could never become
-			# next period's opening.
-			if r.staff_type != "Field":
+			# Field staff and Business Line AL Rule employees earn AL without being
+			# seeded in this table, so create the row on first submit — otherwise
+			# their closing AL could never become next period's opening.
+			if r.staff_type != "Field" and r.get("al_mode") != "Business Line AL Rule":
 				continue
 			bal = frappe.get_doc({
 				"doctype": "OTPL Employee Leave Balance",
@@ -2375,6 +2462,15 @@ def _persist_leave_balances(doc):
 			bal.flags.ignore_permissions = True
 			bal.insert(ignore_permissions=True)
 			bal_name = bal.name
+		al_policy.post_payroll_movements(
+			doc, r,
+			opening=_opening_al(r),
+			generated=r.al_generated,
+			consumed=r.adjusted_from_al,
+			closing=r.closing_al,
+			generated_on=r.get("al_generated_on"),
+			al_mode=r.get("al_mode"),
+		)
 		frappe.db.set_value(
 			"OTPL Employee Leave Balance",
 			bal_name,
@@ -2431,6 +2527,7 @@ def _restore_leave_balances(doc):
 			"al_balance": opening,
 			"as_on_date": add_days(doc.from_date, -1),
 		}, update_modified=True)
+	al_policy.cancel_payroll_movements(doc.name)
 
 
 # -----------------------------------------------------------------------------
@@ -2493,6 +2590,8 @@ def get_calculation_trace(doc, employee):
 	payable_balance_map = _fetch_payroll_payable_balance(ids_for_fetch, to_date)
 	al_eligible_emps = _fetch_al_eligible_employees(ids_for_fetch)
 	al_eligible_bls = _fetch_al_eligible_business_lines()
+	al_rule_emps = _fetch_al_rule_employees(emps_for_fetch)
+	cl_credited_map = _fetch_cl_credited_holidays(ids_for_fetch, from_date, to_date)
 
 	att = att_map.get(employee, {})
 	leaves = leave_map.get(employee, {"full_leave_dates": set(), "half_leave_dates": set(), "short_leave_count": 0})
@@ -2528,6 +2627,8 @@ def get_calculation_trace(doc, employee):
 			advance=advance_map.get(parent_id, {"full": 0.0, "part": 0.0}),
 			payable_balance=payable_balance_map.get(parent_id, 0.0),
 			al_eligible=(parent_id in al_eligible_emps and parent_emp.get("business_line") in al_eligible_bls),
+			al_rule=(parent_id in al_rule_emps),
+			cl_credited_holidays=cl_credited_map.get(parent_id, set()),
 		)
 		payable_days_override = parent_row["payable_days"]
 
@@ -2542,6 +2643,8 @@ def get_calculation_trace(doc, employee):
 		travelling_dates=travelling_map.get(employee, set()),
 		payable_balance=payable_balance,
 		al_eligible=al_eligible,
+		al_rule=(employee in al_rule_emps),
+		cl_credited_holidays=cl_credited_map.get(employee, set()),
 		payable_days_override=payable_days_override,
 		payable_days_source=parent_id,
 	)
@@ -2617,6 +2720,7 @@ def get_calculation_trace(doc, employee):
 	part_adv = flt(advance.get("part", 0.0))
 
 	is_field_al = (staff_type == "Field")
+	is_rule_al = (row.get("al_mode") == "Business Line AL Rule")
 	al_reason = []
 	if not is_worker_site:
 		al_reason.append("not Worker@Site")
@@ -2670,7 +2774,13 @@ def get_calculation_trace(doc, employee):
 				("AL Calculation",
 				 "ENABLED (Field staff rule: AL per qualifying holiday, forfeited on any leave)"
 				 if is_field_al else
-				 ("ENABLED" if al_eligible else "DISABLED — " + ", ".join(al_reason))),
+				 "ENABLED (Business Line AL Rule: {0} + {1} + {2} is set on the Business Line's "
+				 "AL Rules — AL replaces work-on-holiday CL; leave is paid from AL first, then CL)"
+				 .format(emp.get("business_line"), location, staff_type)
+				 if is_rule_al else
+				 ("ENABLED" if al_eligible else "DISABLED — " + ", ".join(al_reason
+				  + ([] if is_worker_site else ["no Business Line AL Rule for {0} + {1} + {2}".format(
+				      emp.get("business_line") or "-", location or "-", staff_type or "-")])))),
 			],
 		},
 		{
@@ -2682,6 +2792,10 @@ def get_calculation_trace(doc, employee):
 				 "{0}  —  {1}".format(
 				     _f(row.get("work_on_holiday", 0)),
 				     ("holiday(s) worked (Present=1 / Half Day=0.5). NOT deducted from Days Worked — "
+				      "the day is paid as part of the month; a worked QUALIFYING holiday earns AL "
+				      "(Col G) as a comp-off on top, NOT Casual Leave (Business Line AL Rule)"
+				      if is_rule_al else
+				      "holiday(s) worked (Present=1 / Half Day=0.5). NOT deducted from Days Worked — "
 				      "the day is paid as part of the month; a worked QUALIFYING holiday also earns "
 				      "Casual Leave as a comp-off on top"
 				      if staff_type not in CL_ENCASHMENT_ONLY_STAFF_TYPES else
@@ -2727,10 +2841,14 @@ def get_calculation_trace(doc, employee):
 			"section": "Computed Columns",
 			"items": [
 				("(G) AL Generated",
-				 "{0}  —  {1}".format(
+				 "{0}  —  {1}{2}".format(
 				     row["al_generated"],
+				     "one per qualifying holiday WORKED (Present = 1, Half Day = 0.5), in place of the "
+				     "work-on-holiday CL; a holiday that already earned CL earns no AL"
+				     if is_rule_al else
 				     "one per qualifying holiday (same rule as Col H) not marked Leave / Absent"
-				     if (is_field_al or al_eligible) else "0 (AL disabled)")),
+				     if (is_field_al or al_eligible) else "0 (AL disabled)",
+				     (": " + row["al_generated_on"]) if row.get("al_generated_on") else "")),
 				("(H) Days Worked",
 				 "{dw} = non-holiday present-ish {nhp} + qualifying holidays {qh}{drv} − 2×{fc} false attendance"
 				 .format(dw=_f(row["days_worked"]), nhp=row["non_holiday_present"],
@@ -2787,6 +2905,12 @@ def get_calculation_trace(doc, employee):
 				 "0.00  —  {0} staff: CL is kept for year-end encashment, never adjusted "
 				 "against leave".format(staff_type)
 				 if staff_type in CL_ENCASHMENT_ONLY_STAFF_TYPES else
+				 "{0}  —  min(days booked as Casual Leave {1}, CL available {2}). AL is used first: "
+				 "OTPL Leave booked the days AL could cover as Leave Without Pay, so CL pays only the "
+				 "days it was actually booked for.".format(
+				     _f(row["adjusted_from_cl"]), approved_full - len(lwp & full_leave_dates),
+				     _f(cl_balance + row.get("cl_generated", 0)))
+				 if is_rule_al else
 				 ("{0}  —  adjustable={1} (approved full-day {2} − Leave Without Pay {3}), AL Bal={4}, "
 				  "CL available={5} (opening {6} + earned this period {7}); CL covers up to 2 of "
 				  "(adjustable−AL Bal). Absent (Col L) is NOT netted here."
@@ -2798,10 +2922,12 @@ def get_calculation_trace(doc, employee):
 				("(N) Adjusted from AL",
 				 "{0}  —  {1}".format(
 				     _f(row["adjusted_from_al"]),
-				     "min(AL available {0} = opening {1} + earned {2}, leave days {3} incl. LWP)".format(
+				     "min(AL available {0} = opening {1} + earned {2}, leave days {3} incl. LWP{4})".format(
 				         _f(flt(al_balance) + flt(row["al_generated"])), _f(al_balance),
-				         row["al_generated"], approved_full)
-				     if is_field_al else
+				         row["al_generated"], approved_full,
+				         " − days paid from CL {0}".format(_f(row["adjusted_from_cl"]))
+				         if (is_rule_al and flt(row["adjusted_from_cl"])) else "")
+				     if (is_field_al or is_rule_al) else
 				     ("min(AL Bal {0}, approved {1})".format(_f(al_balance), approved_full)
 				      if al_eligible else "0 (AL disabled)"))),
 				("(O) Balance CL",
@@ -2819,7 +2945,7 @@ def get_calculation_trace(doc, employee):
 				          _f(al_balance), row["al_generated"], _f(row["adjusted_from_al"])))
 				     if is_field_al else
 				     ("{0} + {1} − {2}".format(_f(al_balance), row["al_generated"], _f(row["adjusted_from_al"]))
-				      if al_eligible else "0 (AL disabled)"))),
+				      if (al_eligible or is_rule_al) else "0 (AL disabled)"))),
 				("(Q) Payable Days",
 				 "{0}  —  {1}".format(_f(row["payable_days"]),
 				                       "TAKEN FROM PARENT employee {0} (this employee is set as that employee's dummy_employee)".format(parent_id)
