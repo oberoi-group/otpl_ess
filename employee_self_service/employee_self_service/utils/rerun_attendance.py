@@ -215,6 +215,15 @@ def check_and_create_leave_attendance(employee, date):
 	""", (employee, date, date), as_dict=True)
 
 	if not leave_app_name:
+		# A day paid from AL has no Leave Application; its OTPL Leave is the
+		# leave record (al_dates).
+		from employee_self_service.employee_self_service.utils.al_policy import (
+			al_leave_on, create_al_attendance,
+		)
+		al_leave = al_leave_on(employee, date)
+		if al_leave:
+			create_al_attendance(employee, date, al_leave)
+			return True
 		return False
 
 	leave_doc = frappe.get_doc("Leave Application", leave_app_name[0].name)

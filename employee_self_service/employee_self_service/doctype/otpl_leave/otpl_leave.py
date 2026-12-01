@@ -462,6 +462,7 @@ class OTPLLeave(Document):
 			doc_before_save = self.get_doc_before_save()
 			if doc_before_save and doc_before_save.status != "Cancelled" and self.status == "Cancelled":
 				self.cancel_linked_leave_applications()
+				self.release_al_days()
 
 		# Re-run the leave's past days (full day, half day or short leave) so
 		# their attendance reflects the now-approved leave. Days from today on
@@ -766,13 +767,15 @@ class OTPLLeave(Document):
 			) or 0)
 
 		# Business Line AL Rule employees (outside Site) use AL BEFORE CL. A full
-		# day AL can cover is booked as Leave Without Pay — payroll then pays it
-		# from AL (Col N) — so CL is only drawn for the days AL cannot cover.
+		# day AL can cover stays on this OTPL Leave only (al_dates): AL is not an
+		# ERPNext leave type, so it gets no Leave Application. Payroll pays it
+		# from AL (Col N). CL, then LWP, is only used for the days AL cannot cover.
 		from employee_self_service.employee_self_service.utils.al_policy import (
 			al_available_for_booking, is_al_rule_employee,
 		)
-		al_remaining = (al_available_for_booking(self.employee)
+		al_remaining = (al_available_for_booking(self.employee, exclude_otpl_leave=self.name)
 		                if is_al_rule_employee(self.employee) else 0.0)
+		al_dates = []
 
 		month_cl_used = {}
 
@@ -793,8 +796,10 @@ class OTPLLeave(Document):
 			if weight == 1.0 and al_remaining >= 1.0:
 				# Paid from AL in payroll. Only whole days: payroll never pays a
 				# half-day leave from AL or CL (Col K deducts it either way).
-				dtype = lwp
 				al_remaining -= 1.0
+				al_dates.append(d)
+				d = add_days(d, 1)
+				continue
 			elif (MONTHLY_CL_CAP - month_cl_used[mkey]) >= weight and annual_cl_remaining >= weight:
 				dtype = casual_leave
 				month_cl_used[mkey] += weight
@@ -809,6 +814,8 @@ class OTPLLeave(Document):
 			else:
 				segments.append([dtype, d, d])
 			d = add_days(d, 1)
+
+		self._book_al_days(al_dates)
 
 		for leave_type, seg_start, seg_end in segments:
 			total_days = date_diff(seg_end, seg_start) + 1
@@ -826,6 +833,48 @@ class OTPLLeave(Document):
 				half_day=seg_half_day,
 				half_day_date=seg_half_day_date
 			)
+
+	def _book_al_days(self, al_dates):
+		"""Record the AL days on this OTPL Leave and mark today's / future ones On
+		Leave now, as a Leave Application would. Past days are rebuilt by
+		refresh_processed_attendance_after_approval, which finds them here."""
+		from employee_self_service.employee_self_service.utils.al_policy import (
+			create_al_attendance, format_al_dates,
+		)
+		if not self.meta.has_field("al_dates"):
+			return
+		self.db_set("al_dates", format_al_dates(al_dates) if al_dates else None, update_modified=False)
+		self.db_set("al_days", len(al_dates), update_modified=False)
+		today = getdate(nowdate())
+		for d in al_dates:
+			if d >= today:
+				create_al_attendance(self.employee, d, self.name)
+
+	def release_al_days(self):
+		"""Undo _book_al_days when the leave is cancelled or deleted: drop the AL
+		days' On Leave attendance, re-run the past ones so they show what really
+		happened, and clear the AL fields (so the AL is free again)."""
+		from employee_self_service.employee_self_service.utils.al_policy import parse_al_dates
+		from employee_self_service.employee_self_service.utils.rerun_attendance import (
+			cancel_and_delete_existing_attendance, rerun_attendance_for_employee_date,
+		)
+		if not self.get("al_dates"):
+			return
+		dates = parse_al_dates(self.al_dates)
+		self.db_set("al_dates", None, update_modified=False)
+		self.db_set("al_days", 0, update_modified=False)
+		today = getdate(nowdate())
+		for d in dates:
+			try:
+				if d < today:
+					rerun_attendance_for_employee_date(self.employee, d)
+				else:
+					cancel_and_delete_existing_attendance(self.employee, d, commit=False)
+			except Exception:
+				frappe.log_error(
+					title="Release AL day failed: {0} {1}".format(self.name, d),
+					message=frappe.get_traceback(),
+				)
 
 	def _casual_leave_days_in_month(self, date):
 		"""Casual Leave DAYS this employee has already taken in ``date``'s calendar
@@ -962,11 +1011,13 @@ class OTPLLeave(Document):
 	def on_trash(self):
 		"""Delete all linked Leave Applications when OTPL Leave is deleted"""
 		self.delete_linked_leave_applications()
+		self.release_al_days()
 
 	def on_cancel(self):
 		"""Cancel all linked Leave Applications when OTPL Leave is cancelled"""
 		with as_system_user():
 			self.cancel_linked_leave_applications()
+			self.release_al_days()
 
 	def cancel_linked_leave_applications(self):
 		"""Cancel all Leave Applications linked to this OTPL Leave"""

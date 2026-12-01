@@ -142,6 +142,16 @@ def process_employee_attendance(employee, location, date, no_check_in=0, staff_t
 		# Leave application exists for this day, skip
 		return "Skipped"
 
+	# A day paid from AL is booked on the OTPL Leave only (no Leave
+	# Application): mark it On Leave from there.
+	from employee_self_service.employee_self_service.utils.al_policy import (
+		al_leave_on, create_al_attendance,
+	)
+	al_leave = al_leave_on(employee, date)
+	if al_leave:
+		create_al_attendance(employee, date, al_leave)
+		return "Skipped"   # same as a Leave Application day
+
 	# --- Forced Leave: sent home by the company, paid as salary (no TA/DA) ---
 	if cint(forced_leave):
 		result = _process_forced_leave(employee, date)
@@ -902,7 +912,12 @@ def repair_half_day_leave_pair(employee, date):
 		# not created, the day would silently end up with NO leave at all (and be
 		# marked Absent — which is exactly how this went wrong before). Treat that
 		# as a failure and rewind rather than persist it.
-		if not frappe.db.get_value("OTPL Leave", merged, "leave_applications"):
+		# A day paid from AL has no Leave Application by design (al_dates on the
+		# OTPL Leave is its leave record), so that counts as created too.
+		merged_vals = frappe.db.get_value("OTPL Leave", merged, ["leave_applications", "al_dates"]) \
+			if frappe.db.has_column("OTPL Leave", "al_dates") else \
+			(frappe.db.get_value("OTPL Leave", merged, "leave_applications"), None)
+		if not (merged_vals[0] or merged_vals[1]):
 			raise RuntimeError(
 				"merged leave {0} has no Leave Application".format(merged)
 			)

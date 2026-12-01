@@ -660,6 +660,7 @@ def calculate_payroll(doc):
 	al_eligible_bls = _fetch_al_eligible_business_lines()
 	al_rule_emps = _fetch_al_rule_employees(all_emps)
 	cl_credited_map = _fetch_cl_credited_holidays(all_ids, from_date, to_date)
+	al_booked_map = _fetch_al_booked_dates(all_ids, from_date, to_date)
 
 	# Memoize payable_days when an out-of-batch parent (or any parent) is
 	# referenced via dummy_employee, so we never recompute it.
@@ -693,6 +694,7 @@ def calculate_payroll(doc):
 			al_eligible=(emp_id in al_eligible_emps and emp_data.get("business_line") in al_eligible_bls),
 			al_rule=(emp_id in al_rule_emps),
 			cl_credited_holidays=cl_credited_map.get(emp_id, set()),
+			al_booked_dates=al_booked_map.get(emp_id, set()),
 		)
 		payable_days_cache[emp_id] = parent_row["payable_days"]
 		return parent_row["payable_days"]
@@ -729,6 +731,7 @@ def calculate_payroll(doc):
 				al_eligible=(eid in al_eligible_emps and (emp.get("business_line") in al_eligible_bls)),
 				al_rule=(eid in al_rule_emps),
 				cl_credited_holidays=cl_credited_map.get(eid, set()),
+				al_booked_dates=al_booked_map.get(eid, set()),
 				payable_days_override=override,
 				payable_days_source=parent_of.get(eid),
 			)
@@ -1101,8 +1104,12 @@ def _fetch_approved_leaves(emp_ids, from_date, to_date):
 		        -- A full-day leave with no Leave Application never materialised
 		        -- (creation failed); it is not counted, as before.
 		        OR leave_applications IS NOT NULL
+		        -- ...unless its days are paid from AL: those are booked on the
+		        -- OTPL Leave only and never get a Leave Application.
+		        {al_clause}
 		      )
-		""",
+		""".format(al_clause="OR COALESCE(al_days, 0) > 0"
+		           if frappe.db.has_column("OTPL Leave", "al_days") else ""),
 		{"emp_ids": tuple(emp_ids), "from_date": from_date, "to_date": to_date},
 		as_dict=True,
 	)
@@ -1520,6 +1527,25 @@ def _fetch_al_rule_employees(emps):
 	}
 
 
+def _fetch_al_booked_dates(emp_ids, from_date, to_date):
+	"""Leave days in the period that OTPL Leave booked as paid from AL (its
+	al_dates; they have no Leave Application). Per employee."""
+	out = defaultdict(set)
+	if not emp_ids or not frappe.db.has_column("OTPL Leave", "al_dates"):
+		return out
+	rows = frappe.db.sql(
+		"""SELECT employee, al_dates FROM `tabOTPL Leave`
+		   WHERE employee IN %(emps)s AND status = 'Approved' AND COALESCE(al_days, 0) > 0
+		     AND approved_from_date <= %(t)s AND approved_to_date >= %(f)s""",
+		{"emps": tuple(emp_ids), "f": from_date, "t": to_date},
+	)
+	for emp, dates in rows:
+		for d in al_policy.parse_al_dates(dates):
+			if from_date <= d <= to_date:
+				out[emp].add(d)
+	return out
+
+
 def _fetch_cl_credited_holidays(emp_ids, from_date, to_date):
 	"""Holidays in the period that already earned a live work-on-holiday CL
 	credit, per employee. A rule-AL employee must not earn AL for the same
@@ -1750,7 +1776,8 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
                         neighbour_holidays=None,
                         travelling_dates=None,
                         al_rule=False,
-                        cl_credited_holidays=None):
+                        cl_credited_holidays=None,
+                        al_booked_dates=None):
 	gross = flt(emp.get("gross_salary"))
 	basic = flt(emp.get("basic_salary"))
 	staff_type = emp.get("staff_type")
@@ -2075,12 +2102,14 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	# Col N: Adjusted from AL
 	if rule_al_enabled:
 		# AL first, then CL. OTPL Leave already applied that order when it booked
-		# the leave: the days AL could cover went in as Leave Without Pay, and only
-		# the rest drew Casual Leave (still capped at 2 a month). So CL pays exactly
-		# the days booked as CL — that keeps the CL ledger and Col M in step — and
-		# AL pays every other full-day leave it can, including days booked as LWP
-		# because AL earned during this period was not yet known at booking time.
-		cl_booked = adjusted_leaves if cl_adjustable else 0
+		# the leave: the days AL could cover stay on the OTPL Leave only
+		# (al_dates, no Leave Application), and only the rest drew Casual Leave
+		# (still capped at 2 a month), then LWP. So CL pays exactly the days
+		# booked as CL — that keeps the CL ledger and Col M in step — and AL pays
+		# every other full-day leave it can: its own booked days, plus LWP days,
+		# since AL earned during this period was not known at booking time.
+		cl_booked = (len(full_leave_dates - (lwp_dates or set()) - (al_booked_dates or set()))
+		             if cl_adjustable else 0)
 		adj_cl = min(cl_booked, max(cl_available, 0))
 		adj_al = min(max(effective_al, 0), max(len(full_leave_dates) - adj_cl, 0))
 		closing_al = effective_al - adj_al
@@ -2592,6 +2621,7 @@ def get_calculation_trace(doc, employee):
 	al_eligible_bls = _fetch_al_eligible_business_lines()
 	al_rule_emps = _fetch_al_rule_employees(emps_for_fetch)
 	cl_credited_map = _fetch_cl_credited_holidays(ids_for_fetch, from_date, to_date)
+	al_booked_map = _fetch_al_booked_dates(ids_for_fetch, from_date, to_date)
 
 	att = att_map.get(employee, {})
 	leaves = leave_map.get(employee, {"full_leave_dates": set(), "half_leave_dates": set(), "short_leave_count": 0})
@@ -2629,6 +2659,7 @@ def get_calculation_trace(doc, employee):
 			al_eligible=(parent_id in al_eligible_emps and parent_emp.get("business_line") in al_eligible_bls),
 			al_rule=(parent_id in al_rule_emps),
 			cl_credited_holidays=cl_credited_map.get(parent_id, set()),
+			al_booked_dates=al_booked_map.get(parent_id, set()),
 		)
 		payable_days_override = parent_row["payable_days"]
 
@@ -2645,6 +2676,7 @@ def get_calculation_trace(doc, employee):
 		al_eligible=al_eligible,
 		al_rule=(employee in al_rule_emps),
 		cl_credited_holidays=cl_credited_map.get(employee, set()),
+		al_booked_dates=al_booked_map.get(employee, set()),
 		payable_days_override=payable_days_override,
 		payable_days_source=parent_id,
 	)
@@ -2906,10 +2938,12 @@ def get_calculation_trace(doc, employee):
 				 "against leave".format(staff_type)
 				 if staff_type in CL_ENCASHMENT_ONLY_STAFF_TYPES else
 				 "{0}  —  min(days booked as Casual Leave {1}, CL available {2}). AL is used first: "
-				 "OTPL Leave booked the days AL could cover as Leave Without Pay, so CL pays only the "
-				 "days it was actually booked for.".format(
-				     _f(row["adjusted_from_cl"]), approved_full - len(lwp & full_leave_dates),
-				     _f(cl_balance + row.get("cl_generated", 0)))
+				 "OTPL Leave kept the {3} day(s) AL could cover on the OTPL Leave itself (no Leave "
+				 "Application), so CL pays only the days it was actually booked for.".format(
+				     _f(row["adjusted_from_cl"]),
+				     len(full_leave_dates - lwp - al_booked_map.get(employee, set())),
+				     _f(cl_balance + row.get("cl_generated", 0)),
+				     len(al_booked_map.get(employee, set()) & full_leave_dates))
 				 if is_rule_al else
 				 ("{0}  —  adjustable={1} (approved full-day {2} − Leave Without Pay {3}), AL Bal={4}, "
 				  "CL available={5} (opening {6} + earned this period {7}); CL covers up to 2 of "
