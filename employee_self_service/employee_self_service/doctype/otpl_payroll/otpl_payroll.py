@@ -47,6 +47,12 @@ WORKER_HARIDWAR_INCENTIVE = 200.0
 STD_HOURS_PER_DAY = 8.0
 # Salary hours used to compute the per-hour rate for OT.
 SALARY_HOURS_PER_DAY = 8.0
+# Hours of the working day an approved leave already accounts for, so OT does
+# not charge them a second time. They match the attendance timing rules: a half
+# day leave frees half the 8-hour day (shift edge ± 4h30m incl. the break), a
+# short leave 2 hours (daily_attendance.adjust_thresholds_for_short_leave).
+HALF_DAY_LEAVE_HOURS = SALARY_HOURS_PER_DAY / 2.0
+SHORT_LEAVE_HOURS = 2.0
 
 # --- Holiday qualifying ("sandwich") rule -----------------------------------
 # A holiday is earned when the employee was present around it. The window is
@@ -110,19 +116,21 @@ def holiday_qualifies_for(employee, h):
 	return holiday_window_qualifies(h, presentish, holidays)
 
 # --- Driver OT rule (hardcoded per business spec) --------------------------
-# Duty ends at 19:30 and OT is ₹100 per COMPLETED hour after it — a checkout
-# at 20:31 earns ₹100, at 21:31 ₹200, and so on:
+# Duty ends at 19:30 and OT is ₹100 for each hour slot the checkout reaches
+# after it — the hour does NOT have to be completed (client, 2026-12-02): a
+# checkout at 19:31 already earns ₹100, at 20:31 ₹200, and so on:
 #
-#     up to 20:30   -> ₹0
-#     20:30 – 21:30 -> ₹100
-#     21:30 – 22:30 -> ₹200
-#     22:30 – 23:30 -> ₹300
-#     after 23:30   -> ₹500 flat, and the hourly bands do NOT apply on top
+#     up to 19:30   -> ₹0
+#     19:31 – 20:30 -> ₹100
+#     20:31 – 21:30 -> ₹200
+#     21:31 – 22:30 -> ₹300
+#     22:31 – 23:30 -> ₹400
+#     after 23:30   -> ₹700 flat, and the hourly bands do NOT apply on top
 #
 # The bands apply whether the driver was local or out of station. A holiday the
 # driver actually worked is a flat ₹700 instead of the day's bands, again local
 # or out of station.
-DRIVER_OT_FLAT = 500.0
+DRIVER_OT_FLAT = 700.0
 # Flat OT for a holiday the driver actually worked. Paid for EVERY worked
 # holiday, not only the ones that pass the qualifying (sandwich) rule. It is
 # paid ON TOP of the day: a qualifying holiday the driver worked stays in Days
@@ -132,28 +140,29 @@ DRIVER_HOLIDAY_OT = 700.0
 DRIVER_OT_PER_HOUR = 100.0
 # Flat allowance for a WORKING day the driver spent out of station. It is an
 # allowance for being away, not overtime, so it stacks ON TOP of whatever the
-# checkout earned that day — including the flat ₹500 for a post-23:30 punch-out
+# checkout earned that day — including the flat ₹700 for a post-23:30 punch-out
 # (the "after 11.30 pm" rule cancels the hourly bands, not this). Holidays are
 # out of scope: a worked holiday already pays its own flat rate, local or away.
 DRIVER_OUT_OF_STATION_OT = 200.0
 DRIVER_DUTY_END = time(19, 30)
-# Absolute clock time past which the flat ₹500 applies, replacing the bands.
+# Absolute clock time past which the flat ₹700 applies, replacing the bands.
 DRIVER_OT_MAX_AFTER = time(23, 30)
-# End of each completed hour after duty end, in order. A checkout past one
-# earns another ₹100.
-DRIVER_OT_HOUR_ENDS = (time(20, 30), time(21, 30), time(22, 30))
+# Start of each hour slot after duty end, in order. A checkout past one earns
+# another ₹100 (the slot only has to be started, not completed).
+DRIVER_OT_HOUR_STARTS = (time(19, 30), time(20, 30), time(21, 30), time(22, 30))
 
 
 def _driver_checkout_ot(checkout_dt, att_date):
 	"""Driver OT for a single day's checkout time (hardcoded bands).
 
-	₹100 for each hour COMPLETED after the 19:30 duty end:
+	₹100 for each hour slot STARTED after the 19:30 duty end:
 
-	    <= 20:30 -> ₹0
-	    <= 21:30 -> ₹100    (e.g. checkout 20:31)
-	    <= 22:30 -> ₹200    (e.g. checkout 21:31)
-	    <= 23:30 -> ₹300
-	    >  23:30 -> ₹500    (flat; the bands do not apply as well)
+	    <= 19:30 -> ₹0
+	    <= 20:30 -> ₹100    (e.g. checkout 19:31)
+	    <= 21:30 -> ₹200    (e.g. checkout 20:31)
+	    <= 22:30 -> ₹300
+	    <= 23:30 -> ₹400
+	    >  23:30 -> ₹700    (flat; the bands do not apply as well)
 
 	Applies to local and out-of-station days alike.
 
@@ -170,7 +179,7 @@ def _driver_checkout_ot(checkout_dt, att_date):
 	# Tested first: a next-day (post-midnight) timestamp is past every boundary.
 	if c > at(DRIVER_OT_MAX_AFTER):
 		return DRIVER_OT_FLAT
-	hours = sum(1 for hour_end in DRIVER_OT_HOUR_ENDS if c > at(hour_end))
+	hours = sum(1 for slot_start in DRIVER_OT_HOUR_STARTS if c > at(slot_start))
 	return DRIVER_OT_PER_HOUR * hours
 
 
@@ -923,7 +932,54 @@ def _fetch_attendance_aggregates(emp_ids, from_date, to_date):
 		if cint(r.extra_early_exit):
 			bucket["extra_early_exit_count"] += 1
 		bucket["working_hours"] += flt(r.working_hours)
+		if r.status == "Half Day" and not flt(r.working_hours):
+			bucket.setdefault("_unmeasured_half_days", set()).add(d)
 
+	# A half-day leave's Leave Application marks the day "Half Day" itself, with
+	# no hours, and the daily attendance job then skips the day — so the half the
+	# employee actually worked never reaches working_hours, and OT was charged
+	# for it. Measure those days from the punches instead, the way worker
+	# attendance does (first IN to last OUT, minus the 30-minute break).
+	unmeasured = {e: b.pop("_unmeasured_half_days") for e, b in out.items()
+	              if b.get("_unmeasured_half_days")}
+	for emp, by_date in _checkin_hours(unmeasured).items():
+		out[emp]["working_hours"] += sum(by_date.values())
+		out[emp]["half_day_checkin_hours"] = by_date
+
+	return out
+
+
+def _checkin_hours(dates_by_emp):
+	"""Worked hours per (employee, date) from Employee Checkin: first IN to last
+	OUT, minus a 30-minute break (same rule as worker_attendance). Rejected
+	punches are ignored. Returns {employee: {date: hours}} for dates with both."""
+	out = defaultdict(dict)
+	if not dates_by_emp:
+		return out
+	all_dates = set().union(*dates_by_emp.values())
+	rejected = ("AND COALESCE(rejected, 0) = 0"
+	            if frappe.db.has_column("Employee Checkin", "rejected") else "")
+	rows = frappe.db.sql(
+		"""SELECT employee, DATE(time) AS d, time, log_type FROM `tabEmployee Checkin`
+		   WHERE employee IN %(emps)s AND DATE(time) BETWEEN %(f)s AND %(t)s {0}
+		   ORDER BY employee, time""".format(rejected),
+		{"emps": tuple(dates_by_emp), "f": min(all_dates), "t": max(all_dates)},
+		as_dict=True,
+	)
+	punches = defaultdict(list)
+	for r in rows:
+		d = getdate(r.d)
+		if d in dates_by_emp.get(r.employee, ()):
+			punches[(r.employee, d)].append(r)
+	for (emp, d), logs in punches.items():
+		first_in = next((l.time for l in logs if l.log_type == "IN"), None)
+		last_out = next((l.time for l in reversed(logs) if l.log_type == "OUT"), None)
+		if not (first_in and last_out):
+			continue
+		hours = max((get_datetime(last_out) - get_datetime(first_in)).total_seconds() / 3600.0, 0)
+		if hours > 0.5:
+			hours -= 0.5
+		out[emp][d] = flt(hours, 2)
 	return out
 
 
@@ -1077,7 +1133,8 @@ def _fetch_approved_leaves(emp_ids, from_date, to_date):
 	Per observation #7 "approved leaves" used in CL/AL adjustment must not
 	include half days or short leaves; they are surfaced separately.
 	"""
-	empty = lambda: {"full_leave_dates": set(), "half_leave_dates": set(), "short_leave_count": 0}
+	empty = lambda: {"full_leave_dates": set(), "half_leave_dates": set(), "short_leave_count": 0,
+	                 "short_leave_dates": set()}
 	out = defaultdict(empty)
 	if not emp_ids:
 		return out
@@ -1127,6 +1184,9 @@ def _fetch_approved_leaves(emp_ids, from_date, to_date):
 		# the Late Deduction column instead of the CL/AL adjustment.
 		if cint(r.short_leave):
 			bucket["short_leave_count"] += 1
+			sd = getdate(r.approved_from_date)
+			if from_date <= sd <= to_date:
+				bucket["short_leave_dates"].add(sd)
 			continue
 
 		if cint(r.half_day):
@@ -1942,6 +2002,17 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	# kept out of qualifying_holiday_dates above; Absent is taken out here. Only
 	# for Worker@Site on an AL-eligible business line, and for Field staff.
 	al_holiday_dates = qualifying_holiday_dates - absent_dates
+	# Forced Leave earns no AL. Its days are Present only so that salary is paid;
+	# they are not work, so a holiday qualifies for AL only on real presence —
+	# judged again without the forced-leave days (Col H still counts it).
+	forced_dates = att.get("forced_leave_dates", set())
+	if forced_dates:
+		al_presentish = presentish_dates - forced_dates
+		al_qualifying = {h for h in qualifying_holiday_dates
+		                 if holiday_window_qualifies(h, al_presentish, holidays_to_skip)}
+	else:
+		al_qualifying = qualifying_holiday_dates
+	al_holiday_dates &= al_qualifying
 	al_generated = len(al_holiday_dates) if (al_enabled or field_al_enabled) else 0
 	al_half_dates = set()
 	if rule_al_enabled:
@@ -1950,8 +2021,8 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 		# 0.5 (Half Day). A holiday that already earned CL (credited before the
 		# rule was set) does not earn AL as well.
 		credited = cl_credited_holidays or set()
-		al_holiday_dates = (present_dates & qualifying_holiday_dates) - credited
-		al_half_dates = (half_day_dates & qualifying_holiday_dates) - credited - al_holiday_dates
+		al_holiday_dates = ((present_dates - forced_dates) & al_qualifying) - credited
+		al_half_dates = (half_day_dates & al_qualifying) - credited - al_holiday_dates
 		al_generated = len(al_holiday_dates) + 0.5 * len(al_half_dates)
 	if not al_mode:
 		al_holiday_dates = set()
@@ -2173,6 +2244,14 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	per_day = (gross / days_in_month) if days_in_month else 0
 	salary_amount = per_day * payable_days
 
+	# Hours of approved half-day / short leave on days counted in H (non-holiday
+	# working days). A date with both keeps only the half day.
+	ot_half_leave_days = len(half_leave_dates - holiday_dates)
+	ot_short_leave_days = len(leaves.get("short_leave_dates", set())
+	                          - half_leave_dates - full_leave_dates - holiday_dates)
+	ot_leave_hours = (ot_half_leave_days * HALF_DAY_LEAVE_HOURS
+	                  + ot_short_leave_days * SHORT_LEAVE_HOURS)
+
 	# ---- Col S: OT/HRA/Petrol (observations #17, #18) ------------------------
 	# OT hours = [working_hours + (QUALIFYING holidays * 8)] - (days_worked * 8)
 	# OT amount = OT hours * (gross / (days_in_month * 8))
@@ -2205,9 +2284,14 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 				driver_out_of_station_days += 1
 		ot_hra_petrol = driver_ot
 	elif ot_eligible and gross and days_in_month:
+		# An approved half day / short leave day counts as a whole day in H, but
+		# the worker is only expected for part of it. The leave is already charged
+		# by its own rule (Col K for a half day), so the hours it covers are not
+		# expected for OT either — otherwise the same leave is deducted twice.
 		ot_hours = (
 			working_hours
 			+ (qualified_holidays * STD_HOURS_PER_DAY)
+			+ ot_leave_hours
 			- (days_worked * SALARY_HOURS_PER_DAY)
 		)
 		hourly_rate = gross / (days_in_month * SALARY_HOURS_PER_DAY)
@@ -2378,6 +2462,8 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 		"salary_amount": flt(salary_amount, 2),
 		"working_hours": flt(working_hours, 2),
 		"ot_hra_petrol": flt(ot_hra_petrol, 2),
+		"ot_hours": flt(ot_hours, 2),
+		"ot_leave_hours": flt(ot_leave_hours, 2),
 		"incentive": flt(incentive, 2),
 		"tada_amount": flt(tada_amount, 2),
 		"hra_amount": flt(hra, 2),
@@ -2996,8 +3082,8 @@ def get_calculation_trace(doc, employee):
 				("(S) OT/HRA/Petrol",
 				 "{0}  —  {1}".format(_f(row["ot_hra_petrol"]),
 				                      ("Driver rule (₹): holidays actually worked × ₹{hol:.0f} "
-				                       "+ checkout bands (₹{hr:.0f} per hour COMPLETED after 19:30, so ≤20:30 ₹0 / "
-				                       "≤21:30 ₹100 / ≤22:30 ₹200 / ≤23:30 ₹300; after 23:30 "
+				                       "+ checkout bands (₹{hr:.0f} per hour slot started after 19:30, so ≤19:30 ₹0 / "
+				                       "≤20:30 ₹100 / ≤21:30 ₹200 / ≤22:30 ₹300 / ≤23:30 ₹400; after 23:30 "
 				                       "flat ₹{flat:.0f} with no bands on top) — all of that local or out of "
 				                       "station alike — + ₹{oos:.0f} × {oosd} out-of-station working day(s), "
 				                       "stacked on top of the band."
@@ -3005,8 +3091,21 @@ def get_calculation_trace(doc, employee):
 				                               flat=DRIVER_OT_FLAT, oos=DRIVER_OUT_OF_STATION_OT,
 				                               oosd=row.get("driver_out_of_station_days", 0))
 				                       if is_driver else
-				                       "OT hours = [working_hours({0:.2f}) + qualifying-holidays({1}) × 8] − (H({2}) × 8) ; amount = OT × Gross/({3}×8)"
-				                       .format(working_hours, row["qualified_holidays"], _f(row["days_worked"]), days_in_month))
+				                       "OT hours {4} = [working_hours({0:.2f}) + qualifying-holidays({1}) × 8 + approved "
+				                       "leave hours {5}] − (H({2}) × 8) ; amount = OT × Gross/({3}×8). Leave hours = "
+				                       "{6} half-day leave(s) × 4 + {7} short leave(s) × 2: hours the leave already "
+				                       "covers, so OT does not deduct the leave a second time.{8}"
+				                       .format(working_hours, row["qualified_holidays"], _f(row["days_worked"]), days_in_month,
+				                               _f(row.get("ot_hours", 0)), _f(row.get("ot_leave_hours", 0)),
+				                               len(half_leave_dates - holiday_dates),
+				                               len(leaves.get("short_leave_dates", set()) - half_leave_dates
+				                                   - full_leave_dates - holiday_dates),
+				                               (" working_hours includes the worked half of {0} half day(s) taken "
+				                                "from check-ins ({1}), as their attendance carries no hours."
+				                                .format(len(att.get("half_day_checkin_hours") or {}),
+				                                        ", ".join("{0} {1:.2f}h".format(d.strftime("%d-%b"), h) for d, h in
+				                                                  sorted((att.get("half_day_checkin_hours") or {}).items()))))
+				                               if att.get("half_day_checkin_hours") else ""))
 				                      if ot_eligible else "N/A (only Worker@Noida/Haridwar or Driver)")),
 				("(T) Incentive",
 				 "{0}  —  {1}".format(_f(row["incentive"]),

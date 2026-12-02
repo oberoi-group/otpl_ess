@@ -6,7 +6,7 @@ from __future__ import unicode_literals
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import date_diff, getdate, nowdate
+from frappe.utils import cint, date_diff, getdate, nowdate
 from employee_self_service.employee_self_service.utils.erp_sync import push_travel_to_remote_erp
 from employee_self_service.employee_self_service.utils.leave_escalation import (
 	resolve_external_manager_pull,
@@ -56,8 +56,8 @@ class TravelRequest(Document):
 		"""
 		On approval, immediately update employee fields based on purpose:
 		- Going on Leave: mark travelling (availability changes to On Leave only after arrival)
-		- Going back to work: clear availability (was On Leave), mark travelling
-		- Going for official work: mark travelling (no availability change)
+		- Going back to work / Going for official work: clear availability
+		  (was On Leave), mark travelling
 		"""
 		if self.status != "Approved" or not self.employee:
 			return
@@ -70,10 +70,10 @@ class TravelRequest(Document):
 
 		if departure <= today <= arrival:
 			# Active travel period
-			if self.purpose == "Going back to work":
-				frappe.db.set_value("Employee", self.employee, {"employee_availability": "", "travelling": 1})
+			if self.purpose in RETURN_TO_WORK_PURPOSES:
+				clear_on_leave(self.name, self.employee, travelling=1)
 			else:
-				# Going on Leave / Going for official work: just mark travelling
+				# Going on Leave: just mark travelling
 				frappe.db.set_value("Employee", self.employee, "travelling", 1)
 		elif today > arrival:
 			# Already past arrival
@@ -92,19 +92,28 @@ class TravelRequest(Document):
 
 		if departure <= today <= arrival:
 			# Travel is currently active — reverse active changes
-			if self.purpose == "Going back to work":
+			if self._should_restore_on_leave():
 				frappe.db.set_value("Employee", self.employee, {"employee_availability": "On Leave", "travelling": 0})
 			else:
-				# Going on Leave / Going for official work: was just travelling
+				# Going on Leave / official work by someone not on leave: was just travelling
 				frappe.db.set_value("Employee", self.employee, "travelling", 0)
 		elif today > arrival:
 			# Travel already completed — reverse completed changes
 			if self.purpose == "Going on Leave":
 				frappe.db.set_value("Employee", self.employee, {"employee_availability": "", "travelling": 0})
-			elif self.purpose == "Going back to work":
+			elif self._should_restore_on_leave():
 				frappe.db.set_value("Employee", self.employee, "employee_availability", "On Leave")
 			# Clear the one-shot flag so it can be re-applied if a new request is created later
 			frappe.db.set_value("Travel Request", self.name, "post_arrival_processed", 0)
+
+	def _should_restore_on_leave(self):
+		"""Deleting a return-to-work request puts On Leave back. "Going back to
+		work" always followed a leave; "Going for official work" only if this
+		request is what removed On Leave (it is often a plain work trip)."""
+		if self.purpose == "Going back to work":
+			return True
+		return (self.purpose == "Going for official work"
+		        and cint(frappe.db.get_value("Travel Request", self.name, "cleared_on_leave")))
 
 	def validate_dates(self):
 		# "Start date must be today or later" — enforced only on first save
@@ -244,6 +253,21 @@ class TravelRequest(Document):
 		)
 
 
+# Either purpose brings an employee who is On Leave back to work: once approved,
+# On Leave is removed so they can check in again.
+RETURN_TO_WORK_PURPOSES = ("Going back to work", "Going for official work")
+
+
+def clear_on_leave(travel_request_name, employee, travelling):
+	"""Remove On Leave from the employee and set ``travelling``. Notes on the
+	Travel Request when it actually removed On Leave, so deleting the request
+	can put it back."""
+	if frappe.db.get_value("Employee", employee, "employee_availability") == "On Leave":
+		frappe.db.set_value("Travel Request", travel_request_name, "cleared_on_leave", 1,
+		                    update_modified=False)
+	frappe.db.set_value("Employee", employee, {"employee_availability": "", "travelling": travelling})
+
+
 def apply_completed_travel(travel_request_name, employee, purpose):
 	"""Apply post-arrival changes for a completed travel request — ONCE.
 
@@ -257,10 +281,9 @@ def apply_completed_travel(travel_request_name, employee, purpose):
 
 	if purpose == "Going on Leave":
 		frappe.db.set_value("Employee", employee, {"employee_availability": "On Leave", "travelling": 0})
-	elif purpose == "Going back to work":
-		frappe.db.set_value("Employee", employee, {"employee_availability": "", "travelling": 0})
+	elif purpose in RETURN_TO_WORK_PURPOSES:
+		clear_on_leave(travel_request_name, employee, travelling=0)
 	else:
-		# Going for official work
 		frappe.db.set_value("Employee", employee, "travelling", 0)
 
 	frappe.db.set_value("Travel Request", travel_request_name, "post_arrival_processed", 1)
@@ -322,13 +345,11 @@ def process_travel_requests():
 
 	Active travel (departure <= today <= arrival):
 	  - Going on Leave: mark travelling=1 (availability stays blank during travel)
-	  - Going back to work: clear availability, mark travelling=1
-	  - Going for official work: mark travelling=1 (no availability change)
+	  - Going back to work / Going for official work: clear availability, mark travelling=1
 
 	Completed travel (today > arrival):
 	  - Going on Leave: set availability=On Leave, travelling=0
-	  - Going back to work: set availability='', travelling=0
-	  - Going for official work: travelling=0 (no availability change)
+	  - Going back to work / Going for official work: set availability='', travelling=0
 	"""
 	today = getdate(nowdate())
 
@@ -383,10 +404,10 @@ def process_travel_requests():
 			mark_travel_dates_present(
 				req.employee, req.date_of_departure, req.date_of_arrival, travel_request=req.name
 			)
-			if req.purpose in ["Going back to work", "Going for official work"]:
-				frappe.db.set_value("Employee", req.employee, {"employee_availability": "", "travelling": 1})
+			if req.purpose in RETURN_TO_WORK_PURPOSES:
+				clear_on_leave(req.name, req.employee, travelling=1)
 			else:
-				# Going on Leave / Going for official work: just mark travelling
+				# Going on Leave: just mark travelling
 				travelling = frappe.db.get_value("Employee", req.employee, "travelling")
 				if not travelling:
 					frappe.db.set_value("Employee", req.employee, "travelling", 1)

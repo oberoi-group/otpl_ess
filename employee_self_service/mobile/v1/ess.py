@@ -862,6 +862,13 @@ def get_dashboard():
         leave_message = ""
         if emp_data.get("employee_availability") == "On Leave":
             leave_message = "You are on leave"
+        # Forced Leave: check-in is blocked (Employee Checkin validate) and the
+        # day is marked Present automatically, so say so instead of offering it.
+        from employee_self_service.employee_self_service.utils.forced_leave import (
+            FORCED_LEAVE_MESSAGE, forced_leave_active,
+        )
+        if forced_leave_active(emp_data.get("name"), getdate()):
+            leave_message = FORCED_LEAVE_MESSAGE
 
         dashboard_data = {
             "notice_board": notice_board,
@@ -3336,6 +3343,16 @@ def get_nearby_team_leaders(latitude=None, longitude=None):
         nearby_leaders = []
         distance_setting = flt(frappe.db.get_value("Employee Self Service Settings", "Employee Self Service Settings", "nearby_leader_distance_threshold")) or 100  
 
+        # Business Line group (Business Line.nearby_tl_group): an employee in a
+        # group is offered team leaders of the same group plus leaders whose
+        # Business Line has no group. No group on the employee's Business Line
+        # = no restriction.
+        from employee_self_service.employee_self_service.utils.nearby_tl_group import (
+            allowed_business_lines, checkin_business_line, grouped_business_lines,
+            leader_allowed, internal_leader_business_lines, external_leader_business_lines)
+        allowed_bl = allowed_business_lines(checkin_business_line(emp_data))
+        grouped_bl = grouped_business_lines() if allowed_bl is not None else set()
+
         # If travelling is checked, return business line reporting manager directly
         if emp_data.get("travelling") == 1:
             business_vertical = emp_data.get("business_vertical") or emp_data.get("external_business_vertical")
@@ -3371,10 +3388,14 @@ def get_nearby_team_leaders(latitude=None, longitude=None):
             AND (ec.location IS NOT NULL AND ec.location != '' OR ec.location_update IS NOT NULL AND ec.location_update != '')
             ORDER BY ec.time DESC
         """, (today(),), as_dict=1)
+        internal_bl = internal_leader_business_lines(
+            {c.employee for c in internal_checkins}) if allowed_bl is not None else {}
         for checkin in internal_checkins:
             if checkin.employee in seen:
                 continue
             seen.add(checkin.employee)
+            if not leader_allowed(internal_bl.get(checkin.employee), allowed_bl, grouped_bl):
+                continue
 
             try:
                 parts = checkin.location.split(",")
@@ -3402,10 +3423,14 @@ def get_nearby_team_leaders(latitude=None, longitude=None):
             AND ll.location != ''
             ORDER BY ll.datetime DESC
         """, (today(),), as_dict=1)
+        external_bl = external_leader_business_lines(
+            {c.employee for c in external_checkins}) if allowed_bl is not None else {}
         for checkin in external_checkins:
             if checkin.employee in seen:
                 continue
             seen.add(checkin.employee)
+            if not leader_allowed(external_bl.get(checkin.employee), allowed_bl, grouped_bl):
+                continue
 
             try:
                 parts = checkin.location.split(",")

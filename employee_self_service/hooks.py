@@ -123,7 +123,10 @@ doc_events = {
     },
     "Employee Checkin": {
         "after_insert": "employee_self_service.employee_self_service.utils.otpl_attendance.after_employee_checkin_insert",
-        "validate": "employee_self_service.employee_self_service.utils.otpl_attendance.validate"
+        "validate": [
+            "employee_self_service.employee_self_service.utils.otpl_attendance.validate",
+            "employee_self_service.employee_self_service.utils.forced_leave.validate_checkin"
+        ]
     },
     "Attendance": {
         "on_submit": "employee_self_service.employee_self_service.utils.travelling_cl_credit.on_attendance_change",
@@ -136,7 +139,10 @@ doc_events = {
             "employee_self_service.employee_self_service.utils.erp_sync.sync_employee_to_remote",
             "employee_self_service.employee_self_service.doctype.employee_device_registration.employee_device_registration.update_device_registration_status"
         ],
-        "validate": "employee_self_service.employee_self_service.utils.employee_worker_sync.sync_worker_fields_before_save",
+        "validate": [
+            "employee_self_service.employee_self_service.utils.employee_worker_sync.sync_worker_fields_before_save",
+            "employee_self_service.employee_self_service.utils.forced_leave.validate_employee"
+        ],
         "before_validate": "employee_self_service.employee_self_service.utils.employee.validate_employee"
     },
     "Employee Pull": {
@@ -282,6 +288,8 @@ fixtures = [
             "Employee-no_validation",
             "Employee-no_validation_base_salary",
             "Employee-forced_leave",
+            "Employee-forced_leave_from_date",
+            "Employee-forced_leave_to_date",
             "Sales Order-external_sales_order"
         ]]],
     }

@@ -26,6 +26,9 @@ def process_daily_attendance():
 		"late_arrival_threshold", "early_exit_threshold", "half_day_arrival_time", "half_day_departure_time"]
 	if frappe.db.has_column("Employee", "forced_leave"):
 		fields.append("forced_leave")
+	if frappe.db.has_column("Employee", "forced_leave_from_date"):
+		fields += ["forced_leave_from_date", "forced_leave_to_date"]
+	from employee_self_service.employee_self_service.utils.forced_leave import in_forced_leave
 	employees = frappe.get_all("Employee", filters={"status": "Active"}, fields=fields)
 
 	processed_count = 0
@@ -40,7 +43,8 @@ def process_daily_attendance():
 				emp.get("no_check_in", 0), emp.get("staff_type"), emp.get("from_hours"), emp.get("to_hours"),
 				emp.get("late_arrival_threshold"), emp.get("early_exit_threshold"),
 				emp.get("half_day_arrival_time"), emp.get("half_day_departure_time"),
-				forced_leave=emp.get("forced_leave", 0)
+				# Only within the Employee's Forced Leave From / To range.
+				forced_leave=1 if in_forced_leave(emp, yesterday) else 0
 			)
 
 			if result == "Processed":
@@ -594,20 +598,14 @@ def is_holiday_for_employee(employee, date):
 def _process_forced_leave(employee, date):
 	"""Mark a Forced Leave day for an employee the company sent home.
 
-	Returns "Skipped" on a holiday, "Processed" once the attendance is made, or
-	None when the employee checked in that day - they worked, so the caller
-	processes the day as usual. The attendance is Present (a paid day for
-	salary) with Attendance.forced_leave set, which OTPL Payroll uses to leave
-	the day out of TA/DA.
+	Returns "Skipped" on a holiday, else "Processed" once the attendance is
+	made. The day is always Present, automatically: check-in is blocked while
+	on Forced Leave and any punch that exists is not considered. Present makes
+	it a paid day for salary; Attendance.forced_leave makes OTPL Payroll leave
+	it out of TA/DA and AL.
 	"""
 	if is_holiday_for_employee(employee, date):
 		return "Skipped"
-	checked_in = frappe.db.sql(
-		"""SELECT 1 FROM `tabEmployee Checkin`
-		   WHERE employee = %s AND DATE(time) = %s AND IFNULL(rejected, 0) = 0 LIMIT 1""",
-		(employee, getdate(date)))
-	if checked_in:
-		return None
 	create_attendance_record(
 		employee=employee,
 		date=date,
@@ -615,7 +613,7 @@ def _process_forced_leave(employee, date):
 		late_entry=False,
 		early_exit=False,
 		working_hours=0,
-		remarks="Forced Leave (auto): salary paid, no TA/DA",
+		remarks="Forced Leave (auto): salary paid, no TA/DA, no AL",
 		extra={"forced_leave": 1},
 	)
 	return "Processed"

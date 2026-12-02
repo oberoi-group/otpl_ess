@@ -69,6 +69,10 @@ def build_reminder_schedule(employee, days=WINDOW_DAYS):
 	# The dashboard blocks check-in while On Leave; today's entry must agree.
 	if emp.employee_availability == "On Leave":
 		leave_days.add(start)
+	# Forced Leave: check-in is blocked and attendance is automatic.
+	from employee_self_service.employee_self_service.utils.forced_leave import forced_leave_active
+	forced_days = {add_days(start, i) for i in range(days)
+	               if forced_leave_active(employee, add_days(start, i))}
 	shift = _location_shift(emp.location, settings)
 	no_checkout = (
 		emp.location in NO_CHECKOUT_LOCATIONS or emp.staff_type in NO_CHECKOUT_STAFF_TYPES
@@ -80,6 +84,7 @@ def build_reminder_schedule(employee, days=WINDOW_DAYS):
 		reason = (
 			holidays.get(date)
 			or ("On Leave" if date in leave_days else None)
+			or ("Forced Leave" if date in forced_days else None)
 			or (None if shift else "No Shift")
 		)
 		if reason:

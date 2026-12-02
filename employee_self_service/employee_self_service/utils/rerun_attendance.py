@@ -243,6 +243,12 @@ def rerun_employee_attendance(employee, location, date, no_check_in=0, staff_typ
 		determine_status,
 	)
 
+	# --- Forced Leave (within its From / To range): auto Present, as the daily job ---
+	from employee_self_service.employee_self_service.utils.forced_leave import forced_leave_active
+	if forced_leave_active(employee, date):
+		from employee_self_service.employee_self_service.utils.daily_attendance import _process_forced_leave
+		return _process_forced_leave(employee, date)
+
 	# --- Worker employees: delegate to run_worker_attendance ---
 	if staff_type == "Worker":
 		from employee_self_service.employee_self_service.utils.worker_attendance import run_worker_attendance

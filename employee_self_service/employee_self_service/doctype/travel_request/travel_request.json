@@ -27,7 +27,8 @@
   "external_report_to",
   "section_break_16",
   "remarks",
-  "post_arrival_processed"
+  "post_arrival_processed",
+  "cleared_on_leave"
  ],
  "fields": [
   {
@@ -172,9 +173,19 @@
    "label": "Post Arrival Processed",
    "no_copy": 1,
    "read_only": 1
+  },
+  {
+   "default": "0",
+   "fieldname": "cleared_on_leave",
+   "fieldtype": "Check",
+   "hidden": 1,
+   "read_only": 1,
+   "no_copy": 1,
+   "label": "Cleared On Leave",
+   "description": "Set when this request removed the employee's On Leave availability, so deleting the request puts it back."
   }
  ],
- "modified": "2026-04-10 02:12:15.066014",
+ "modified": "2026-12-02 15:00:00.000000",
  "modified_by": "Administrator",
  "module": "Employee Self Service",
  "name": "Travel Request",
