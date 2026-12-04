@@ -639,71 +639,30 @@ def approve_employee_checkin():
         checkin_doc.time = updated_time if updated_time else checkin_doc.time
         checkin_doc.save(ignore_permissions=True)
 
-        # Process attendance for the employee on that day only if it's not the current day
-        try:
-            from employee_self_service.employee_self_service.utils.daily_attendance import (
-                process_employee_attendance,
-            )
-            from frappe.utils import getdate, today
-
-            attendance_date = getdate(checkin_doc.time)
-            current_date = getdate(today())
-            employee = checkin_doc.employee
-            employee_location = frappe.db.get_value("Employee", employee, "location")
-
-            # Only auto-process attendance if the checkin is for a past day (not current day)
-            if attendance_date >= current_date:
-                return gen_response(
-                    200,
-                    "Check-in approved successfully.",
-                )
-
-            # Check if attendance already exists
-            existing_attendance = frappe.db.get_value(
-                "Attendance",
-                {
-                    "employee": employee,
-                    "attendance_date": attendance_date,
-                    "docstatus": 1,
-                },
-                ["name", "leave_application"],
-                as_dict=True,
-            )
-
-            if existing_attendance:
-                if existing_attendance.leave_application:
-                    # Leave-based attendance exists, don't process
-                    return gen_response(
-                        200,
-                        "Check-in approved successfully.",
-                    )
-                else:
-                    # Cancel existing attendance to reprocess
-                    att_doc = frappe.get_doc("Attendance", existing_attendance.name)
-                    att_doc.cancel()
-                    frappe.db.commit()
-
-            # Process attendance for the past day
-            process_employee_attendance(employee, employee_location, attendance_date,staff_type=checkin_doc.staff_type)
-
-            return gen_response(
-                200, "Check-in approved and attendance processed successfully"
-            )
-
-        except Exception as attendance_error:
-            frappe.log_error(
-                title=f"Approve Checkin - Attendance Processing Error: {checkin_doc.employee}",
-                message=frappe.get_traceback(),
-            )
-            return gen_response(
-                200,
-                "Check-in approved successfully",
-            )
+        return gen_response(200, _reprocess_day_after_checkin_decision(checkin_doc, "approved"))
 
     except frappe.PermissionError:
         return gen_response(500, "Not permitted to approve Employee Checkin")
     except Exception as e:
         return exception_handler(e)
+
+
+def _reprocess_day_after_checkin_decision(checkin_doc, decision):
+    """Rebuild that day's attendance after the check-in is approved / rejected.
+    Returns the message for the app."""
+    from frappe.utils import getdate
+    from employee_self_service.employee_self_service.utils.rerun_attendance import (
+        reprocess_attendance_after_checkin_decision,
+    )
+    try:
+        reprocess_attendance_after_checkin_decision(checkin_doc.employee, getdate(checkin_doc.time))
+    except Exception:
+        frappe.log_error(
+            title="Checkin {0} - Attendance Processing Error: {1}".format(decision, checkin_doc.employee),
+            message=frappe.get_traceback(),
+        )
+        return "Check-in {0} successfully, but attendance could not be updated.".format(decision)
+    return "Check-in {0} successfully".format(decision)
 
 
 @frappe.whitelist()
@@ -741,9 +700,10 @@ def reject_employee_checkin():
 
         # Mark as a rejected
         frappe.db.set_value("Employee Checkin", checkin_name,"rejected",1)
-        frappe.db.commit()
 
-        return gen_response(200, "Check-in rejected successfully")
+        # A past day may already carry attendance built from this punch (or be
+        # waiting on it): rebuild that day as if the punch never happened.
+        return gen_response(200, _reprocess_day_after_checkin_decision(checkin_doc, "rejected"))
 
     except frappe.PermissionError:
         return gen_response(500, "Not permitted to reject Employee Checkin")

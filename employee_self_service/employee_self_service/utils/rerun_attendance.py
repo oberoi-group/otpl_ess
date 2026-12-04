@@ -178,10 +178,14 @@ def cancel_and_delete_existing_attendance(employee, date, commit=True):
 	for att in attendance_records:
 		try:
 			att_doc = frappe.get_doc("Attendance", att.name)
+			# A re-run is system work, often triggered by a manager who has no
+			# cancel/delete right on Attendance; without this it failed with
+			# PermissionError and the stale record stayed.
+			att_doc.flags.ignore_permissions = True
 			if att_doc.docstatus == 1:
 				att_doc.cancel()
 			if att_doc.docstatus in (0, 2):
-				frappe.delete_doc("Attendance", att.name, force=True)
+				frappe.delete_doc("Attendance", att.name, force=True, ignore_permissions=True)
 			cancelled_count += 1
 		except Exception as e:
 			frappe.log_error(
@@ -482,3 +486,31 @@ def rerun_attendance_for_employee_date(employee, date):
 			error_log=traceback_msg
 		)
 		return "Error"
+
+
+def reprocess_attendance_after_checkin_decision(employee, date):
+	"""Rebuild ONE day's attendance after a check-in on it is approved or rejected.
+
+	Only that employee's Attendance for that date is touched. Today / future days
+	are left to the nightly job, and a leave day is left alone. No commit here:
+	the caller's request commits.
+	"""
+	from frappe.utils import nowdate
+
+	date = getdate(date)
+	if date >= getdate(nowdate()):
+		return "Deferred"
+	if frappe.db.exists("Leave Application", {
+			"employee": employee, "from_date": ["<=", date], "to_date": [">=", date], "docstatus": 1}):
+		return "Leave"
+
+	emp = frappe.db.get_value("Employee", employee, ["location", "no_check_in", "staff_type",
+		"from_hours", "to_hours", "late_arrival_threshold", "early_exit_threshold",
+		"half_day_arrival_time", "half_day_departure_time"], as_dict=True)
+
+	cancel_and_delete_existing_attendance(employee, date, commit=False)
+
+	return rerun_employee_attendance(
+		employee, emp.location, date, emp.no_check_in, emp.staff_type,
+		emp.from_hours, emp.to_hours, emp.late_arrival_threshold, emp.early_exit_threshold,
+		emp.half_day_arrival_time, emp.half_day_departure_time)

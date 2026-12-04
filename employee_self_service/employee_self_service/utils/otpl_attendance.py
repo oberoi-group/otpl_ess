@@ -349,32 +349,17 @@ def approve_checkin(checkin_name, log_time=None, ignore_permission=False):
             ),
         }
 
+    from employee_self_service.employee_self_service.utils.rerun_attendance import (
+        reprocess_attendance_after_checkin_decision,
+    )
     try:
-        # Check if attendance already exists
-        existing_attendance = frappe.db.get_value(
-            "Attendance",
-            {"employee": employee, "attendance_date": attendance_date, "docstatus": 1},
-            ["name", "leave_application"],
-            as_dict=True,
-        )
+        result = reprocess_attendance_after_checkin_decision(employee, attendance_date)
 
-        if existing_attendance:
-            if existing_attendance.leave_application:
-                # Leave-based attendance exists, don't process
-                return {
-                    "status": "success",
-                    "message": "Check-in approved successfully. Attendance not processed due to existing leave application.",
-                }
-            else:
-                # Cancel existing attendance to reprocess
-                att_doc = frappe.get_doc("Attendance", existing_attendance.name)
-                att_doc.cancel()
-                frappe.db.commit()
-
-        # Process attendance for the day
-        result = process_employee_attendance(
-            employee, employee_location, attendance_date
-        )
+        if result == "Leave":
+            return {
+                "status": "success",
+                "message": "Check-in approved successfully. Attendance not processed due to existing leave application.",
+            }
 
         return {
             "status": "success",
