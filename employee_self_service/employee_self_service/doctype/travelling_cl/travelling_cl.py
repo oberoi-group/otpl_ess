@@ -115,6 +115,20 @@ class TravellingCL(Document):
 		checkins = self._linked_pending_checkins()
 		for c in checkins:
 			frappe.db.set_value("Employee Checkin", c.name, "rejected", 1, update_modified=False)
+
+		# Rebuild each day those punches fell on, as if they never happened.
+		from employee_self_service.employee_self_service.utils.rerun_attendance import (
+			reprocess_attendance_after_checkin_decision,
+		)
+		dates = {getdate(frappe.db.get_value("Employee Checkin", c.name, "time")) for c in checkins}
+		for d in sorted(dates):
+			try:
+				reprocess_attendance_after_checkin_decision(self.employee, d)
+			except Exception:
+				frappe.log_error(
+					title="Travelling CL reject - attendance re-run failed: {0} {1}".format(self.employee, d),
+					message=frappe.get_traceback(),
+				)
 		if checkins:
 			frappe.db.commit()
 

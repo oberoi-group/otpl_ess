@@ -353,23 +353,28 @@ def _process_field_attendance(employee, date):
 	Field staff attendance: irrespective of location.
 	If any checkin exists for the day → Present (no checkout/hours needed).
 	No checkin → Absent.
+
+	Same approval rules as every other staff type: while an out-of-location
+	checkin is still waiting for the manager the day is Skipped (approving or
+	rejecting it re-processes the day), and a rejected checkin counts as if it
+	never happened.
 	"""
-	has_checkin = frappe.db.sql(
-		"""SELECT name FROM `tabEmployee Checkin`
+	checkins = frappe.db.sql(
+		"""SELECT time, approval_required, approved, rejected FROM `tabEmployee Checkin`
 		WHERE employee = %s AND time >= %s AND time < %s
-		LIMIT 1""",
-		(employee, date, add_days(date, 1))
+		ORDER BY time ASC""",
+		(employee, date, add_days(date, 1)),
+		as_dict=True
 	)
 
-	if has_checkin:
-		checkin_record = frappe.db.sql(
-			"""SELECT time FROM `tabEmployee Checkin`
-			WHERE employee = %s AND time >= %s AND time < %s
-			ORDER BY time ASC LIMIT 1""",
-			(employee, date, add_days(date, 1)),
-			as_dict=True
-		)
-		checkin_time = checkin_record[0].time if checkin_record else None
+	for checkin in checkins:
+		if checkin.approval_required and not checkin.approved and not checkin.rejected:
+			return "Skipped"
+
+	checkins = [c for c in checkins if not c.rejected]
+
+	if checkins:
+		checkin_time = checkins[0].time
 
 		create_attendance_record(
 			employee=employee,
