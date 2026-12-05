@@ -388,12 +388,18 @@ def rerun_employee_attendance(employee, location, date, no_check_in=0, staff_typ
 	from employee_self_service.employee_self_service.utils.daily_attendance import (
 		build_location_rules,
 		apply_out_of_location_shift_times,
+		is_travelling_cl_checkout,
 	)
 	location_rules = build_location_rules(
 		location, date, employee, from_hours, to_hours,
 		emp_late_arrival_threshold, emp_early_exit_threshold,
 		emp_half_day_arrival_time, emp_half_day_departure_time
 	)
+
+	# Approved Travelling CL: the check-out (from out of location OR from an
+	# office location) is taken as the location's office closing time.
+	if not checkout_out_of_location and is_travelling_cl_checkout(employee, date, checkout_time):
+		checkout_out_of_location = True
 
 	# Non-Site out-of-location approved punches use the standard shift time so
 	# the out-of-location punch is not treated as late / early.

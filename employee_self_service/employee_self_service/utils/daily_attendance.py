@@ -308,6 +308,11 @@ def process_employee_attendance(employee, location, date, no_check_in=0, staff_t
 		emp_half_day_arrival_time, emp_half_day_departure_time
 	)
 
+	# Approved Travelling CL: the check-out (from out of location OR from an
+	# office location) is taken as the location's office closing time.
+	if not checkout_out_of_location and is_travelling_cl_checkout(employee, date, checkout_time):
+		checkout_out_of_location = True
+
 	# Non-Site out-of-location approved punches use the standard shift time so
 	# the out-of-location punch is not treated as late / early.
 	checkin_time, checkout_time = apply_out_of_location_shift_times(
@@ -1216,6 +1221,24 @@ def apply_out_of_location_shift_times(checkin_time, checkout_time,
 		checkout_time = _datetime_at(date, location_rules.shift_end_time)
 
 	return checkin_time, checkout_time
+
+
+def is_travelling_cl_checkout(employee, date, checkout_time):
+	"""True if the day's check-out must be taken as the office closing time
+	because the employee has an APPROVED Travelling CL covering ``date``.
+
+	On a travelling day the check-out counts as the shift end time of the
+	employee's ESS Location, wherever it was punched: out of location, or from
+	an office location (Noida / Haridwar / Lucknow). An in-location punch needs
+	no approval, so without this it would be judged on its real time and
+	wrongly flagged early exit / extra early exit.
+	"""
+	if not (employee and date and checkout_time):
+		return False
+	from employee_self_service.employee_self_service.doctype.travelling_cl.travelling_cl import (
+		has_approved_travelling_cl,
+	)
+	return has_approved_travelling_cl(employee, date)
 
 
 def is_holiday_for_company(date):

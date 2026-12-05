@@ -938,8 +938,9 @@ def _fetch_attendance_aggregates(emp_ids, from_date, to_date):
 	# A half-day leave's Leave Application marks the day "Half Day" itself, with
 	# no hours, and the daily attendance job then skips the day — so the half the
 	# employee actually worked never reaches working_hours, and OT was charged
-	# for it. Measure those days from the punches instead, the way worker
-	# attendance does (first IN to last OUT, minus the 30-minute break).
+	# for it. Measure those days from the punches instead: first IN to last OUT.
+	# No lunch break is taken off — a half day (e.g. 09:00-13:00 / 09:30-13:30)
+	# ends before the break (client, 2026-12-03).
 	unmeasured = {e: b.pop("_unmeasured_half_days") for e, b in out.items()
 	              if b.get("_unmeasured_half_days")}
 	for emp, by_date in _checkin_hours(unmeasured).items():
@@ -951,8 +952,10 @@ def _fetch_attendance_aggregates(emp_ids, from_date, to_date):
 
 def _checkin_hours(dates_by_emp):
 	"""Worked hours per (employee, date) from Employee Checkin: first IN to last
-	OUT, minus a 30-minute break (same rule as worker_attendance). Rejected
-	punches are ignored. Returns {employee: {date: hours}} for dates with both."""
+	OUT. Used only for Half Day attendance, so the 30-minute lunch break that
+	worker_attendance takes off a full day is NOT deducted: the half day ends
+	before the break. Rejected punches are ignored. Returns {employee: {date:
+	hours}} for dates with both."""
 	out = defaultdict(dict)
 	if not dates_by_emp:
 		return out
@@ -977,8 +980,6 @@ def _checkin_hours(dates_by_emp):
 		if not (first_in and last_out):
 			continue
 		hours = max((get_datetime(last_out) - get_datetime(first_in)).total_seconds() / 3600.0, 0)
-		if hours > 0.5:
-			hours -= 0.5
 		out[emp][d] = flt(hours, 2)
 	return out
 
@@ -3103,7 +3104,9 @@ def get_calculation_trace(doc, employee):
 				                               (" working_hours includes the worked half of {0} half day(s) taken "
 				                                "from check-ins ({1}), as their attendance carries no hours."
 				                                .format(len(att.get("half_day_checkin_hours") or {}),
-				                                        ", ".join("{0} {1:.2f}h".format(d.strftime("%d-%b"), h) for d, h in
+				                                        ", ".join("{0} {1}:{2:02d} ({3:.2f}h)".format(
+				                                                      d.strftime("%d-%b"), int(round(h * 60)) // 60,
+				                                                      int(round(h * 60)) % 60, h) for d, h in
 				                                                  sorted((att.get("half_day_checkin_hours") or {}).items()))))
 				                               if att.get("half_day_checkin_hours") else ""))
 				                      if ot_eligible else "N/A (only Worker@Noida/Haridwar or Driver)")),
