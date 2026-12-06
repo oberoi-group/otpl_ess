@@ -140,7 +140,7 @@ def reevaluate_holiday_credit(employee, date):
 	locked first, serialising every reconciliation for this employee until the
 	caller commits."""
 	date = getdate(date)
-	if _earns_al_instead(employee):
+	if _earns_al_instead(employee, date):
 		# Business Line AL Rule: this employee earns AL (in payroll) for a worked
 		# holiday, not CL. Credits granted before the rule was set are left as
 		# they are — neither re-granted nor reverted — and payroll gives no AL
@@ -162,11 +162,14 @@ def reevaluate_holiday_credit(employee, date):
 	return None
 
 
-def _earns_al_instead(employee):
+def _earns_al_instead(employee, date):
 	"""True when a Business Line AL Rule gives this employee AL in place of the
-	work-on-holiday CL (see utils/al_policy.py)."""
-	from employee_self_service.employee_self_service.utils.al_policy import is_al_rule_employee
-	return is_al_rule_employee(employee)
+	work-on-holiday CL for a holiday on ``date`` (see utils/al_policy.py). A
+	holiday before Settings > AL Rules Effective From still earns CL."""
+	from employee_self_service.employee_self_service.utils.al_policy import (
+		al_rule_active_on, is_al_rule_employee,
+	)
+	return al_rule_active_on(date) and is_al_rule_employee(employee)
 
 
 def _lock_employee(employee):
@@ -527,16 +530,18 @@ def on_attendance_change(doc, method=None):
 	)
 	if not emp or emp.staff_type in EXCLUDED_STAFF_TYPES:
 		return
-	if _earns_al_instead(employee):
+	from employee_self_service.employee_self_service.doctype.otpl_payroll.otpl_payroll import (
+		QUALIFY_MARGIN_DAYS,
+	)
+	d = getdate(attendance_date)
+	# Skip only when every holiday this day can affect falls under the AL Rule
+	# (on/after its effective date); earlier holidays still earn CL.
+	if _earns_al_instead(employee, add_days(d, -QUALIFY_MARGIN_DAYS)):
 		return
 	holiday_list = emp.holiday_list or _default_holiday_list(emp.company)
 	if not holiday_list:
 		return
 
-	from employee_self_service.employee_self_service.doctype.otpl_payroll.otpl_payroll import (
-		QUALIFY_MARGIN_DAYS,
-	)
-	d = getdate(attendance_date)
 	window = {"s": add_days(d, -QUALIFY_MARGIN_DAYS), "e": add_days(d, QUALIFY_MARGIN_DAYS)}
 	holidays = set(frappe.db.sql_list(
 		"""

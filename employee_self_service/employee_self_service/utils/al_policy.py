@@ -38,6 +38,24 @@ RULE_EXCLUDED_STAFF_TYPES = ("Field",)
 
 
 # ---------------------------------------------------------------------------
+# Start date: Employee Self Service Settings > AL Rules Effective From
+# ---------------------------------------------------------------------------
+def al_rules_effective_from():
+	"""The date Business Line AL Rules start to apply, or None (apply at once)."""
+	settings = "Employee Self Service Settings"
+	if not frappe.get_meta(settings).has_field("al_rules_effective_from"):
+		return None
+	value = frappe.db.get_single_value(settings, "al_rules_effective_from")
+	return getdate(value) if value else None
+
+
+def al_rule_active_on(date):
+	"""True if AL Rules apply on ``date`` (on or after the effective date)."""
+	start = al_rules_effective_from()
+	return not start or getdate(date) >= start
+
+
+# ---------------------------------------------------------------------------
 # Who is AL-enabled by rule (the AL Rules table itself, and its validation,
 # live on the Business Line doctype in oberoi_thermit_custom_report)
 # ---------------------------------------------------------------------------

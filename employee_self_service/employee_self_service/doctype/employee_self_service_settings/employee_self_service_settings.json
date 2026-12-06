@@ -54,7 +54,9 @@
   "attendance_reminder_offsets",
   "column_break_attendance_reminder",
   "site_check_in_reminder_time",
-  "enable_reminder_refresh_push"
+  "enable_reminder_refresh_push",
+  "annual_leave_section",
+  "al_rules_effective_from"
  ],
  "fields": [
   {
@@ -328,10 +330,21 @@
    "fieldname": "enable_reminder_refresh_push",
    "fieldtype": "Check",
    "label": "Enable Reminder Refresh Push"
+  },
+  {
+   "fieldname": "annual_leave_section",
+   "fieldtype": "Section Break",
+   "label": "Annual Leave (AL) outside Site"
+  },
+  {
+   "description": "Business Line AL Rules apply only from this date. Payroll for a period starting before it, leave days before it and holidays before it keep the old rule (CL). Blank = rules apply at once.",
+   "fieldname": "al_rules_effective_from",
+   "fieldtype": "Date",
+   "label": "AL Rules Effective From"
   }
  ],
  "issingle": 1,
- "modified": "2026-10-18 12:00:00.000000",
+ "modified": "2026-12-06 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Employee Self Service",
  "name": "Employee Self Service Settings",

@@ -667,7 +667,7 @@ def calculate_payroll(doc):
 	payable_balance_map = _fetch_payroll_payable_balance(all_ids, to_date)
 	al_eligible_emps = _fetch_al_eligible_employees(all_ids)
 	al_eligible_bls = _fetch_al_eligible_business_lines()
-	al_rule_emps = _fetch_al_rule_employees(all_emps)
+	al_rule_emps = _fetch_al_rule_employees(all_emps, from_date)
 	cl_credited_map = _fetch_cl_credited_holidays(all_ids, from_date, to_date)
 	al_booked_map = _fetch_al_booked_dates(all_ids, from_date, to_date)
 
@@ -1574,10 +1574,15 @@ def _fetch_al_eligible_business_lines():
 	return {r[0] for r in rows}
 
 
-def _fetch_al_rule_employees(emps):
+def _fetch_al_rule_employees(emps, from_date=None):
 	"""Employees outside Site (other than Field staff) whose Business Line +
 	Location + Staff Type match a row of the Business Line's AL Rules table.
-	They earn AL instead of work-on-holiday CL. See utils/al_policy.py."""
+	They earn AL instead of work-on-holiday CL. See utils/al_policy.py.
+
+	Nobody, for a payroll period that starts before Employee Self Service
+	Settings > AL Rules Effective From: that month stays on the old rule."""
+	if from_date and not al_policy.al_rule_active_on(from_date):
+		return set()
 	rules = al_policy.get_al_rules()
 	if not rules:
 		return set()
@@ -2706,7 +2711,7 @@ def get_calculation_trace(doc, employee):
 	payable_balance_map = _fetch_payroll_payable_balance(ids_for_fetch, to_date)
 	al_eligible_emps = _fetch_al_eligible_employees(ids_for_fetch)
 	al_eligible_bls = _fetch_al_eligible_business_lines()
-	al_rule_emps = _fetch_al_rule_employees(emps_for_fetch)
+	al_rule_emps = _fetch_al_rule_employees(emps_for_fetch, from_date)
 	cl_credited_map = _fetch_cl_credited_holidays(ids_for_fetch, from_date, to_date)
 	al_booked_map = _fetch_al_booked_dates(ids_for_fetch, from_date, to_date)
 

@@ -771,7 +771,7 @@ class OTPLLeave(Document):
 		# ERPNext leave type, so it gets no Leave Application. Payroll pays it
 		# from AL (Col N). CL, then LWP, is only used for the days AL cannot cover.
 		from employee_self_service.employee_self_service.utils.al_policy import (
-			al_available_for_booking, is_al_rule_employee,
+			al_available_for_booking, al_rule_active_on, is_al_rule_employee,
 		)
 		al_remaining = (al_available_for_booking(self.employee, exclude_otpl_leave=self.name)
 		                if is_al_rule_employee(self.employee) else 0.0)
@@ -793,7 +793,8 @@ class OTPLLeave(Document):
 				month_cl_used[mkey] = self._casual_leave_days_in_month(d)
 
 			weight = _day_weight(d)
-			if weight == 1.0 and al_remaining >= 1.0:
+			# AL only for days on/after Settings > AL Rules Effective From.
+			if weight == 1.0 and al_remaining >= 1.0 and al_rule_active_on(d):
 				# Paid from AL in payroll. Only whole days: payroll never pays a
 				# half-day leave from AL or CL (Col K deducts it either way).
 				al_remaining -= 1.0
