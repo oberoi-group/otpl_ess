@@ -24,7 +24,7 @@ from decimal import Decimal
 import frappe
 from frappe import _
 from frappe.model.document import Document
-from frappe.utils import add_days, cint, cstr, flt, getdate, get_last_day, get_datetime
+from frappe.utils import add_days, cint, cstr, flt, formatdate, getdate, get_last_day, get_datetime
 
 from employee_self_service.employee_self_service.utils.daily_attendance import (
 	normalize_half_day_period,
@@ -194,6 +194,7 @@ class OTPLPayroll(Document):
 		self.days_in_period = (getdate(self.to_date) - getdate(self.from_date)).days + 1
 		self.title = _("Payroll {0} to {1}").format(self.from_date, self.to_date)
 		self.validate_employees_active()
+		self.validate_employees_joined_by_to_date()
 		self.validate_all_active_employees_present()
 
 		# Whenever the user (or the engine) edits rows manually, refresh the
@@ -222,7 +223,7 @@ class OTPLPayroll(Document):
 			# A draft that has never been filled - nothing to protect yet.
 			return
 		filters = _build_employee_filter(frappe._dict(
-			{k: self.get(k) for k in ("company", "staff_type", "location", "business_line", "employee")}))
+			{k: self.get(k) for k in ("company", "staff_type", "location", "business_line", "employee", "to_date")}))
 		expected = {
 			r[0] for r in frappe.db.sql(
 				"SELECT e.name FROM `tabEmployee` e WHERE {0}".format(filters["sql"]),
@@ -238,6 +239,31 @@ class OTPLPayroll(Document):
 				  "them back (or set them Left on the Employee master if they have left):")
 				+ "<br>" + "<br>".join("• {0} ({1})".format(e, (names.get(e) or "").strip()) for e in missing),
 				title=_("Employees Missing From Payroll"))
+
+	def validate_employees_joined_by_to_date(self):
+		"""Refuse rows for employees whose Date of Joining is after To Date.
+
+		Get Employees and Calculate Salary already leave them out; this catches
+		a row added by hand, an older draft, or a To Date moved earlier.
+		"""
+		emp_ids = list({r.employee for r in (self.get("employees") or []) if r.employee})
+		if not emp_ids:
+			return
+		late = frappe.db.sql(
+			"""SELECT name, employee_name, date_of_joining FROM `tabEmployee`
+			   WHERE name IN %s AND date_of_joining > %s
+			   ORDER BY date_of_joining, name""",
+			(tuple(emp_ids), getdate(self.to_date)), as_dict=True)
+		if late:
+			frappe.throw(
+				_("These employees join after this payroll's To Date {0} and cannot be on it. "
+				  "Remove them, or press Calculate Salary again (it leaves them out):").format(
+					formatdate(self.to_date))
+				+ "<br>" + "<br>".join(
+					"• {0} ({1}): joins {2}".format(e.name, (e.employee_name or "").strip(),
+												   formatdate(e.date_of_joining))
+					for e in late),
+				title=_("Joining Date After Payroll Period"))
 
 	def validate_employees_active(self):
 		"""Only Active employees may be on the payroll.
@@ -805,6 +831,10 @@ def _build_employee_filter(doc):
 	if doc.get("employee"):
 		conditions.append("e.name = %(employee)s")
 		values["employee"] = doc["employee"]
+	if doc.get("to_date"):
+		# Someone who joins after the period ends has nothing to be paid for it.
+		conditions.append("(e.date_of_joining IS NULL OR e.date_of_joining <= %(to_date)s)")
+		values["to_date"] = getdate(doc["to_date"])
 
 	return {"sql": " AND ".join(conditions), "values": values}
 
