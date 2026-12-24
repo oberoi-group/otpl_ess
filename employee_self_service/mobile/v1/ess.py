@@ -24,7 +24,7 @@ from frappe.utils import (
     cint,
     now
 )
-from employee_self_service.mobile.v1.reports_to_validation import update_reports_to
+from employee_self_service.mobile.v1.reports_to_validation import update_reports_to, reports_to_debug_context
 from employee_self_service.mobile.v1.api_utils import (
     gen_response,
     generate_key,
@@ -1299,6 +1299,7 @@ def create_employee_log(
     report_to = None,
     external=None
 ):
+    emp_data = None
     try:
         if not log_time:
             log_time = now_datetime().__str__()[:-7]
@@ -1360,7 +1361,21 @@ def create_employee_log(
         return gen_response(200, "Employee log added",log_doc)
     except Exception as e:
         frappe.db.rollback()
-        return exception_handler(e)
+        employee_name = employee or (emp_data.get("name") if emp_data else None)
+        context = reports_to_debug_context(
+            employee_name, report_to, external,
+            request_data={
+                "log_type": log_type,
+                "log_time": log_time,
+                "location": location,
+                "employee (sent by manager)": employee,
+                "manager": manager,
+                "order": order,
+                "requested_from": requested_from,
+                "has_image": "file" in frappe.request.files if frappe.request else None,
+            },
+        )
+        return exception_handler(e, context=context)
 
 
 @frappe.whitelist()
