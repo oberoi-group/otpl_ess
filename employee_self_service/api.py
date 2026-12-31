@@ -2,9 +2,16 @@ import frappe
 from frappe.utils import getdate, now_datetime, add_days
 
 
-@frappe.whitelist(allow_guest=True)
+# Roles allowed to read staff check-in locations (feed + India Map).
+LOCATION_FEED_ROLES = ("System Manager", "HR Manager", "HR User")
+
+
+@frappe.whitelist()
 def locations(date=None):
     """Return employee check-in locations and active employee data.
+
+    Login required, and only for LOCATION_FEED_ROLES. The other ERP's India
+    Map calls this with the API key stored in its ERP Sync Settings.
 
     Accessible at: /api/method/employee_self_service.api.locations?date=2026-03-21
 
@@ -13,6 +20,8 @@ def locations(date=None):
         total_active_employees – count of active employees
         employee_list – all active employees (for search dropdown)
     """
+    frappe.only_for(LOCATION_FEED_ROLES)
+
     if not date:
         date = frappe.utils.today()
     else:

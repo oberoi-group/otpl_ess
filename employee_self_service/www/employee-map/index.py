@@ -9,5 +9,8 @@ def get_context(context):
         frappe.local.flags.redirect_location = "/login?redirect-to=/employee-map"
         raise frappe.Redirect
 
+    from employee_self_service.api import LOCATION_FEED_ROLES
+    frappe.only_for(LOCATION_FEED_ROLES)
+
     context.no_cache = 1
     context.show_sidebar = False
