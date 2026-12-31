@@ -5,7 +5,7 @@
 from __future__ import unicode_literals
 import frappe
 from frappe.model.document import Document
-from frappe.utils import date_diff, add_days, getdate, get_first_day, get_last_day, nowdate, flt
+from frappe.utils import date_diff, add_days, getdate, get_first_day, get_last_day, nowdate, flt, formatdate
 from employee_self_service.employee_self_service.utils.erp_sync import push_leave_to_remote_erp
 from employee_self_service.employee_self_service.utils.travelling_cl_credit import (
 	CL_ENCASHMENT_ONLY_STAFF_TYPES,
@@ -69,6 +69,8 @@ class OTPLLeave(Document):
 				"To withdraw the day's leave, cancel {0} instead.".format(self.merged_into),
 				title="Merged Half Day"
 			)
+
+		self.validate_no_overlapping_leave()
 
 		# Validate status change to Cancelled
 		if not self.get("__islocal"):
@@ -354,6 +356,89 @@ class OTPLLeave(Document):
 				return row.name
 
 		return None
+
+	@staticmethod
+	def _leave_days(from_date, to_date, half_day=0, half_day_date=None):
+		"""(full days, half day date) of a leave range. Single-day Half Day → no full days."""
+		if not (from_date and to_date):
+			return set(), None
+		start, end = getdate(from_date), getdate(to_date)
+		full = {add_days(start, i) for i in range(date_diff(end, start) + 1)}
+		half = None
+		if half_day:
+			half = getdate(half_day_date) if half_day_date else start
+			full.discard(half)
+		return full, half
+
+	def _own_range(self):
+		if self.status == "Approved" and self.approved_from_date and self.approved_to_date:
+			return self.approved_from_date, self.approved_to_date
+		return self.from_date, self.to_date
+
+	def validate_no_overlapping_leave(self):
+		"""Refuse a leave whose dates are already covered by another live leave.
+
+		A second Pending / Approved leave for the same days could never be honoured
+		— its Leave Application would collide with the first one — and only clutters
+		the approver's list. Checked when a leave is applied, approved or its dates
+		change. Half Day against Half Day on the same date stays with
+		validate_half_day (opposite halves are allowed and merged); Short Leave
+		has its own rules.
+		"""
+		if self.short_leave or self.status not in ("Pending", "Approved"):
+			return
+		# Applying or changing dates: any live leave blocks. Approving: only an
+		# Approved one does, so one of an existing pair of Pending duplicates can
+		# still be approved (the other is then refused when its turn comes).
+		blocking = ["Pending", "Approved"]
+		if not self.is_new():
+			before = self.get_doc_before_save()
+			if before and before.status == self.status and all(
+				str(before.get(f) or "") == str(self.get(f) or "")
+				for f in ("from_date", "to_date", "approved_from_date", "approved_to_date",
+				          "half_day", "half_day_date")):
+				return
+			if before and before.status != "Approved" and self.status == "Approved":
+				blocking = ["Approved"]
+
+		own_from, own_to = self._own_range()
+		own_full, own_half = self._leave_days(own_from, own_to, self.half_day, self.half_day_date)
+		if not (own_full or own_half):
+			return
+		own_all = own_full | ({own_half} if own_half else set())
+
+		lo, hi = min(own_all), max(own_all)
+		others = frappe.db.sql("""
+			select name, status, from_date, to_date, approved_from_date, approved_to_date,
+				half_day, half_day_date
+			from `tabOTPL Leave`
+			where employee = %(employee)s and name != %(name)s and status in %(blocking)s
+				and ifnull(short_leave, 0) = 0
+				and ((from_date <= %(hi)s and to_date >= %(lo)s)
+					or (approved_from_date <= %(hi)s and approved_to_date >= %(lo)s))
+			order by from_date""", {"employee": self.employee, "name": self.name or "",
+				"blocking": tuple(blocking), "lo": lo, "hi": hi}, as_dict=True)
+
+		for o in others:
+			if o.status == "Approved" and o.approved_from_date and o.approved_to_date:
+				o_from, o_to = o.approved_from_date, o.approved_to_date
+			else:
+				o_from, o_to = o.from_date, o.to_date
+			o_full, o_half = self._leave_days(o_from, o_to, o.half_day, o.half_day_date)
+			clash = (own_full & o_full) | (own_full & ({o_half} if o_half else set()))
+			if own_half and own_half in o_full:
+				clash.add(own_half)
+			if clash:
+				days = sorted(clash)
+				when = formatdate(days[0]) if len(days) == 1 else "{0} to {1}".format(
+					formatdate(days[0]), formatdate(days[-1]))
+				frappe.throw(
+					"Leave {0} ({1}) from {2} to {3} already covers {4}. The same dates "
+					"cannot be applied twice. Apply only for the other dates, or get {0} "
+					"rejected or cancelled first.".format(
+						o.name, o.status, formatdate(o_from), formatdate(o_to), when),
+					title="Leave Already Applied"
+				)
 
 	def validate_no_half_day_conflict(self):
 		"""A Short Leave cannot be taken for a half the employee is already off for.
