@@ -2245,16 +2245,36 @@ def employee_device_info(**kwargs):
 def auto_login_with_device_token(**kwargs):
     try:
         data = kwargs
-        device_registration = frappe.db.get_value(
-            "Employee Device Registration",
-            {"unique_id": data.get("unique_id")},
-            ["employee"],
-            as_dict=True,
-        )
-        if device_registration:
-            employee_user = frappe.db.get_value(
-                "Employee", device_registration.get("employee"), "user_id"
+        unique_id = (data.get("unique_id") or "").strip()
+        device_registration = None
+        if unique_id:
+            device_registration = frappe.db.get_value(
+                "Employee Device Registration",
+                {"unique_id": unique_id},
+                ["employee", "status"],
+                as_dict=True,
             )
+        if device_registration:
+            employee = frappe.db.get_value(
+                "Employee",
+                device_registration.get("employee"),
+                ["user_id", "status"],
+                as_dict=True,
+            ) or {}
+            employee_user = employee.get("user_id")
+            # Refuse device login for a left registration, a non-active
+            # employee, or a disabled / missing user: no keys are issued and
+            # the app is sent back to the password login screen.
+            if (
+                device_registration.get("status") == "Left"
+                or employee.get("status") != "Active"
+                or not employee_user
+                or not frappe.db.get_value("User", employee_user, "enabled")
+            ):
+                frappe.response["redirect_to_login"] = True
+                return gen_response(
+                    200, "Your employee status is not active. Please contact HR."
+                )
             if employee_user:
                 validate_employee(employee_user)
                 emp_data = get_employee_by_user(employee_user)
