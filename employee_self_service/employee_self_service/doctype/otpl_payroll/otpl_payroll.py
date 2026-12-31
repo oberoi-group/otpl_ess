@@ -336,9 +336,8 @@ class OTPLPayroll(Document):
 				title=_("Inactive Employees"))
 
 	def before_submit(self):
-		# Runs before on_submit on purpose: _persist_leave_balances commits
-		# mid-submit, so a refusal raised there would leave the payroll
-		# submitted with nothing booked.
+		# Refuse before anything is written: on_submit rolls AL balances
+		# forward and books the payroll.
 		self.validate_rows_bookable()
 
 	def validate_rows_bookable(self):
@@ -2358,7 +2357,7 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	cl_balance = flt(cl_balance)
 	cl_generated = flt(cl_generated)
 
-	al_balance = flt(balance.get("al_balance") or balance.get("year_opening_al") or 0)
+	al_balance = _stored_al_balance(balance)
 
 	# CL available to absorb THIS period's leave = the opening balance plus any
 	# work-on-holiday CL earned during the period. The opening balance alone is
@@ -2827,6 +2826,10 @@ def _persist_leave_balances(doc):
 	standard Leave Allocation system and is not written here.
 	"""
 	for r in doc.employees:
+		if not _row_has_al(r):
+			# No AL for this employee in this payroll: Closing AL is just 0,
+			# not a balance, so leave their stored AL exactly as it is.
+			continue
 		bal_name = frappe.db.get_value(
 			"OTPL Employee Leave Balance", {"employee": r.employee}, "name"
 		)
@@ -2863,7 +2866,34 @@ def _persist_leave_balances(doc):
 			},
 			update_modified=True,
 		)
-	frappe.db.commit()
+
+
+def _stored_al_balance(balance):
+	"""Opening AL from an OTPL Employee Leave Balance record (as a dict).
+
+	A stored balance of 0 is a real balance. The year's opening is used only
+	when there is no balance at all (no record)."""
+	al = balance.get("al_balance")
+	if al is None:
+		al = balance.get("year_opening_al")
+	return flt(al)
+
+
+def _row_has_al(row):
+	"""Whether AL applies to this payroll row, i.e. its Closing AL is a real
+	balance to carry forward.
+
+	Rows calculated since AL Rule (al_mode) was added say so directly: blank
+	means no AL. Older rows (al_mode never set) had no-AL rows forced to
+	Closing AL 0 with nothing generated or used; Field staff are excluded from
+	that test because their balance is forfeited to 0 by any leave."""
+	mode = row.get("al_mode")
+	if mode is not None:
+		return bool(mode)
+	if row.get("staff_type") == "Field":
+		return True
+	return bool(flt(row.get("closing_al")) or flt(row.get("adjusted_from_al"))
+	            or flt(row.get("al_generated")))
 
 
 def _opening_al(row):
@@ -3102,7 +3132,7 @@ def get_calculation_trace(doc, employee):
 	nh_half_leave = len([d for d in half_leave_dates if d not in holiday_dates])
 
 	cl_balance = flt(cl_bal)
-	al_balance = flt(balance.get("al_balance") or balance.get("year_opening_al") or 0)
+	al_balance = _stored_al_balance(balance)
 	if saved:
 		al_balance = _opening_al(saved)
 	full_adv = flt(advance.get("full", 0.0))
