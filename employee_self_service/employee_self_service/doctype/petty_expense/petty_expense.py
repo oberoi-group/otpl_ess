@@ -30,18 +30,15 @@ class PettyExpense(Document):
         self.make_journal_entry()
 
     def on_cancel(self):
-        if self.journal_entry:
-            if (
-                frappe.db.get_value("Journal Entry", self.journal_entry, "docstatus")
-                == 1
-            ):
-                frappe.throw(
-                    _(
-                        "{0} is linked with journal entry {1}".format(
-                            self.name, self.journal_entry
-                        )
-                    )
-                )
+        # The journal cannot be cancelled first (this form links to it), so the
+        # old "cancel the journal first" rule made both uncancellable: cancel it here.
+        if self.journal_entry and frappe.db.get_value(
+            "Journal Entry", self.journal_entry, "docstatus"
+        ) == 1:
+            jv_doc = frappe.get_doc("Journal Entry", self.journal_entry)
+            jv_doc.flags.ignore_links = True
+            jv_doc.flags.ignore_permissions = True
+            jv_doc.cancel()
 
     def make_journal_entry(self):
         jv_doc = frappe.new_doc("Journal Entry")
@@ -49,6 +46,10 @@ class PettyExpense(Document):
         jv_doc.company = self.company
         jv_doc.posting_date = self.date
         jv_doc.user_remark = self.description
+        if jv_doc.meta.has_field("otpl_ref_doctype"):
+            # link back to the form, as on every other OTPL-generated journal
+            jv_doc.otpl_ref_doctype = self.doctype
+            jv_doc.otpl_ref_name = self.name
         jv_doc.append(
             "accounts",
             dict(
@@ -65,6 +66,8 @@ class PettyExpense(Document):
                 cost_center=self.cost_center,
             ),
         )
-        jv_doc = jv_doc.submit()
+        # submit() of a new document returns None in v12: keep jv_doc
+        jv_doc.submit()
         self.journal_entry = jv_doc.name
-        frappe.db.set_value(self.doctype, self.name, "journal_entry", jv_doc.name)
+        # update_modified=False: the open form can still be cancelled without a reload
+        frappe.db.set_value(self.doctype, self.name, "journal_entry", jv_doc.name, update_modified=False)
