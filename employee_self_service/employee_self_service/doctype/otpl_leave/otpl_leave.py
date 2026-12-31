@@ -45,13 +45,16 @@ class OTPLLeave(Document):
 			if self.half_day:
 				self.validate_half_day()
 
-			# Calculate total number of days
+			# Calculate total number of days. Sundays / holidays are not leave days
+			# once the holiday rule is on (utils/holiday_rule.py), except for
+			# people with AL, whose leave still counts them.
 			if self.from_date and self.to_date:
-				self.total_no_of_days = date_diff(self.to_date, self.from_date) + 1
+				self.total_no_of_days = self._leave_day_count(self.from_date, self.to_date)
 				if self.half_day:
 					self.total_no_of_days -= 0.5
 			if self.approved_from_date and self.approved_to_date:
-				self.total_no_of_approved_days = date_diff(self.approved_to_date, self.approved_from_date) + 1
+				self.total_no_of_approved_days = self._leave_day_count(
+					self.approved_from_date, self.approved_to_date)
 				if self.half_day:
 					self.total_no_of_approved_days -= 0.5
 
@@ -206,6 +209,21 @@ class OTPLLeave(Document):
 		if employee_doc.location == "Site" and employee_doc.staff_type == "Worker":
 			if self.short_leave == 1 or self.half_day == 1:
 				frappe.throw("Short Leave or Half Day not allowed")
+
+	def _holidays_not_booked(self, from_date, to_date):
+		"""Holidays between the dates that this leave does not book (rule 3 of
+		utils/holiday_rule.py). Empty when the rule is off or the employee has AL."""
+		from employee_self_service.employee_self_service.utils.holiday_rule import (
+			leave_holidays_to_skip,
+		)
+		if not (self.employee and from_date and to_date):
+			return set()
+		return leave_holidays_to_skip(self.employee, from_date, to_date)
+
+	def _leave_day_count(self, from_date, to_date):
+		"""Calendar days between the dates, without the holidays not booked as leave."""
+		days = date_diff(to_date, from_date) + 1
+		return days - len(self._holidays_not_booked(from_date, to_date))
 
 	def validate_half_day(self):
 		"""Validate a Half Day leave.
@@ -779,6 +797,14 @@ class OTPLLeave(Document):
 
 		month_cl_used = {}
 
+		# Sundays / holidays inside the leave are not booked (holiday rule, rule 3):
+		# they get no CL and no LWP, and payroll pays them if the person worked or
+		# was on paid leave on the working day before or after. The Leave
+		# Applications are broken around them (ERPNext would otherwise mark them
+		# On Leave), so the 2 CL days a month go to working days. Empty when the
+		# rule is off, and for people with AL, whose booking stays as it was.
+		holidays_not_booked = self._holidays_not_booked(from_date, to_date)
+
 		def _day_weight(d):
 			# The half day counts as 0.5 of a leave day; every other day is 1.
 			if self.half_day and self.half_day_date and getdate(self.half_day_date) == d:
@@ -788,6 +814,9 @@ class OTPLLeave(Document):
 		segments = []   # [leave_type, seg_start, seg_end]
 		d = from_date
 		while d <= to_date:
+			if d in holidays_not_booked:
+				d = add_days(d, 1)
+				continue
 			mkey = (d.year, d.month)
 			if mkey not in month_cl_used:
 				month_cl_used[mkey] = self._casual_leave_days_in_month(d)
@@ -901,6 +930,10 @@ class OTPLLeave(Document):
 			fields=["from_date", "to_date", "half_day", "half_day_date", "description"],
 		)
 
+		# A Casual Leave application booked before the holiday rule started can
+		# still span a Sunday; that Sunday is not a CL day under the rule.
+		not_booked = self._holidays_not_booked(month_start, month_end) if rows else set()
+
 		total = 0.0
 		for r in rows:
 			if r.description == own_stamp:
@@ -908,6 +941,8 @@ class OTPLLeave(Document):
 			s = max(getdate(r.from_date), month_start)
 			e = min(getdate(r.to_date), month_end)
 			days = date_diff(e, s) + 1
+			days -= sum(1 for h in not_booked if s <= h <= e
+			            and not (r.half_day and r.half_day_date and getdate(r.half_day_date) == h))
 			if r.half_day and r.half_day_date and s <= getdate(r.half_day_date) <= e:
 				days -= 0.5
 			total += days

@@ -33,7 +33,7 @@ def process_attendance_manually(doc_name):
 	
 	try:
 		if doc.process_for_all:
-			employees = frappe.get_all("Employee", filters={"status": "Active"}, pluck="name")
+			employees = [r[0] for r in frappe.get_all("Employee", filters={"status": "Active"}, as_list=True)]
 			log = []
 			for emp in employees:
 				result = process_attendance_for_employee(emp, getdate(doc.date))
@@ -467,7 +467,7 @@ def process_monthly_late_deductions():
 	last_month_start = get_first_day(last_month_end)
 	
 	# Get all active employees
-	employees = frappe.get_all("Employee", filters={"status": "Active"}, pluck="name")
+	employees = [r[0] for r in frappe.get_all("Employee", filters={"status": "Active"}, as_list=True)]
 	
 	for employee in employees:
 		try:
@@ -589,7 +589,7 @@ def process_previous_day_attendance():
 	"""
 	yesterday = add_days(getdate(), -1)
 	
-	employees = frappe.get_all("Employee", filters={"status": "Active"}, pluck="name")
+	employees = [r[0] for r in frappe.get_all("Employee", filters={"status": "Active"}, as_list=True)]
 	
 	processed_count = 0
 	skipped_count = 0

@@ -72,9 +72,9 @@ QUALIFY_WORKING_DAYS = 3
 QUALIFY_MARGIN_DAYS = 21
 
 
-def working_days_around(h, step, holidays_to_skip):
-	"""The next ``QUALIFY_WORKING_DAYS`` working dates from ``h``, walking
-	backwards (step=-1) or forwards (step=+1) over holidays.
+def working_days_around(h, step, holidays_to_skip, n=QUALIFY_WORKING_DAYS):
+	"""The next ``n`` (default ``QUALIFY_WORKING_DAYS``) working dates from ``h``,
+	walking backwards (step=-1) or forwards (step=+1) over holidays.
 
 	The walk gives up after ``QUALIFY_MARGIN_DAYS`` calendar days — the span
 	for which neighbouring holiday / attendance data was fetched — and
@@ -88,7 +88,7 @@ def working_days_around(h, step, holidays_to_skip):
 		if d in holidays_to_skip:
 			continue
 		found.append(d)
-		if len(found) == QUALIFY_WORKING_DAYS:
+		if len(found) == n:
 			break
 	return found
 
@@ -114,6 +114,31 @@ def holiday_qualifies_for(employee, h):
 		[{"employee": employee}], h - margin, h + margin).get(employee, set())
 	presentish = _fetch_presentish_in_window([employee], h - margin, h + margin).get(employee, set())
 	return holiday_window_qualifies(h, presentish, holidays)
+
+
+# --- Sundays and holidays next to leave and absent days (Amit, 23 Dec 2026) --
+# Always on (utils/holiday_rule.py). Col H no longer uses the 3-working-day
+# window above for holidays. Only the LAST working day before the
+# holiday and the FIRST working day after it count (other holidays stepped over):
+#   * paid   - worked (present-ish) OR on paid leave (CL, or AL) on either day;
+#   * unpaid - absent, Leave Without Pay, or not worked, on BOTH days;
+#   * not decided - neither day paid it and the day after is not processed yet
+#     (typically the first working day of next month): the payroll cannot be
+#     submitted until it is.
+# AL earned (Col G) and the work-on-holiday CL credit keep the old function.
+def decide_holiday_by_neighbours(h, good_dates, is_known, holidays_to_skip):
+	"""'paid', 'unpaid' or 'undecided' for holiday ``h``. ``good_dates`` are the
+	days that pay it (worked or paid leave); ``is_known(d)`` says whether day ``d``
+	has been decided (processed, or covered by leave)."""
+	before = working_days_around(h, -1, holidays_to_skip, n=1)
+	after = working_days_around(h, 1, holidays_to_skip, n=1)
+	before = before[0] if before else None
+	after = after[0] if after else None
+	if before in good_dates or after in good_dates:
+		return "paid"
+	if all(d is None or is_known(d) for d in (before, after)):
+		return "unpaid"
+	return "undecided"
 
 # --- Driver OT rule (hardcoded per business spec) --------------------------
 # Duty ends at 19:30 and OT is ₹100 for each hour slot the checkout reaches
@@ -240,6 +265,27 @@ class OTPLPayroll(Document):
 				+ "<br>" + "<br>".join("• {0} ({1})".format(e, (names.get(e) or "").strip()) for e in missing),
 				title=_("Employees Missing From Payroll"))
 
+	@frappe.whitelist()
+	def remove_joined_after_employees(self):
+		"""Remove Late Joiners button: take off rows for employees whose Date of
+		Joining is after To Date and save. Returns who was removed."""
+		if self.docstatus != 0:
+			frappe.throw(_("Only a draft payroll can be changed."))
+		emp_ids = list({r.employee for r in self.employees if r.employee})
+		late = {r[0] for r in frappe.db.sql(
+			"SELECT name FROM `tabEmployee` WHERE name IN %s AND date_of_joining > %s",
+			(tuple(emp_ids), getdate(self.to_date)))} if emp_ids else set()
+		if not late:
+			return []
+		removed = sorted(late)
+		self.set("employees", [r for r in self.employees if r.employee not in late])
+		self.set("order_allocations", [r for r in (self.get("order_allocations") or [])
+									   if r.employee not in late])
+		for i, r in enumerate(self.employees, 1):
+			r.idx = i
+		self.save()  # validate recomputes totals and order allocations
+		return removed
+
 	def validate_employees_joined_by_to_date(self):
 		"""Refuse rows for employees whose Date of Joining is after To Date.
 
@@ -308,6 +354,10 @@ class OTPLPayroll(Document):
 		  costed to the dummy order.
 		  Zero gross with no days worked is only reported after submit
 		  (_zero_gross_warning): such rows book nothing.
+		* A Sunday / holiday the holiday rule could not decide yet
+		  (holidays_not_decided, e.g. the 31st when the 1st of next month is not
+		  processed). Employees cannot be left off the payroll, so the whole
+		  submit waits for it.
 		"""
 		rows = [r for r in (self.get("employees") or []) if r.employee]
 		if not rows:
@@ -324,9 +374,11 @@ class OTPLPayroll(Document):
 				(tuple({r.employee for r in rows}),))
 		}
 
-		no_line, no_mobile, zero_gross = [], [], []
+		no_line, no_mobile, zero_gross, not_decided = [], [], [], []
 		for r in rows:
 			label = "{0} ({1})".format(r.employee, (r.employee_name or "").strip())
+			if (r.get("holidays_not_decided") or "").strip():
+				not_decided.append(_("{0}: {1}").format(label, r.holidays_not_decided))
 			if not r.business_line:
 				no_line.append(label + (
 					_(" - now set on the Employee master, run Calculate Salary again")
@@ -353,7 +405,11 @@ class OTPLPayroll(Document):
 				(_("Mobile number not defined on the Employee master for these employees:"), no_mobile),
 				(_("Gross salary is zero but these employees worked days, so they would be "
 				   "paid nothing. Set the gross salary on the Employee master, then Calculate "
-				   "Salary again:"), zero_gross)):
+				   "Salary again:"), zero_gross),
+				(_("Sunday / holiday not decided: the employee did not work, and was not on "
+				   "paid leave, on the working day before it, and the working day after it is "
+				   "not processed yet. Process that attendance, then Calculate Salary again:"),
+				 not_decided)):
 			if names:
 				problems.append("<b>{0}</b><br>{1}".format(
 					heading, "<br>".join("• " + n for n in names)))
@@ -696,6 +752,7 @@ def calculate_payroll(doc):
 	al_rule_emps = _fetch_al_rule_employees(all_emps, from_date)
 	cl_credited_map = _fetch_cl_credited_holidays(all_ids, from_date, to_date)
 	al_booked_map = _fetch_al_booked_dates(all_ids, from_date, to_date)
+	holiday_rule_map = _fetch_holiday_rule_context(all_emps, from_date, to_date)
 
 	# Memoize payable_days when an out-of-batch parent (or any parent) is
 	# referenced via dummy_employee, so we never recompute it.
@@ -730,6 +787,7 @@ def calculate_payroll(doc):
 			al_rule=(emp_id in al_rule_emps),
 			cl_credited_holidays=cl_credited_map.get(emp_id, set()),
 			al_booked_dates=al_booked_map.get(emp_id, set()),
+			holiday_rule=holiday_rule_map.get(emp_id),
 		)
 		payable_days_cache[emp_id] = parent_row["payable_days"]
 		return parent_row["payable_days"]
@@ -767,10 +825,16 @@ def calculate_payroll(doc):
 				al_rule=(eid in al_rule_emps),
 				cl_credited_holidays=cl_credited_map.get(eid, set()),
 				al_booked_dates=al_booked_map.get(eid, set()),
+				holiday_rule=holiday_rule_map.get(eid),
 				payable_days_override=override,
 				payable_days_source=parent_of.get(eid),
 			)
 			rows.append(row)
+			if row.get("holidays_not_decided"):
+				log_lines.append(
+					"{0}: holiday(s) {1} not decided - the working day after is not processed "
+					"yet; process it and Calculate Salary again before submitting".format(
+						eid, row["holidays_not_decided"]))
 		except Exception:
 			frappe.log_error(
 				title="OTPL Payroll calc error: {0}".format(emp["employee"]),
@@ -1660,6 +1724,114 @@ def _fetch_cl_credited_holidays(emp_ids, from_date, to_date):
 	return out
 
 
+def _fetch_paid_leave_dates(emp_ids, start, end):
+	"""Full days of paid leave per employee in [start, end]: days of a submitted,
+	approved Leave Application whose type is not Leave Without Pay (in practice
+	Casual Leave; the half day of a half-day application is left out, it is
+	present-ish already), plus the days OTPL Leave booked as paid from AL
+	(al_dates, which have no Leave Application). Used by the holiday rule to
+	treat paid leave next to a Sunday like a worked day."""
+	out = defaultdict(set)
+	if not emp_ids:
+		return out
+	rows = frappe.db.sql(
+		"""
+		SELECT la.employee, la.from_date, la.to_date,
+		       COALESCE(la.half_day, 0) AS half_day, la.half_day_date
+		FROM `tabLeave Application` la
+		INNER JOIN `tabLeave Type` lt ON lt.name = la.leave_type
+		WHERE la.employee IN %(emp_ids)s
+		  AND la.docstatus = 1
+		  AND la.status = 'Approved'
+		  AND COALESCE(lt.is_lwp, 0) = 0
+		  AND la.from_date <= %(end)s
+		  AND la.to_date   >= %(start)s
+		""",
+		{"emp_ids": tuple(emp_ids), "start": start, "end": end},
+		as_dict=True,
+	)
+	for r in rows:
+		half = getdate(r.half_day_date) if (cint(r.half_day) and r.half_day_date) else None
+		d = max(getdate(r.from_date), start)
+		last = min(getdate(r.to_date), end)
+		while d <= last:
+			if d != half:
+				out[r.employee].add(d)
+			d += timedelta(days=1)
+	for emp, dates in _fetch_al_booked_dates(emp_ids, start, end).items():
+		out[emp] |= dates
+	return out
+
+
+def _fetch_holiday_rule_context(emps, from_date, to_date):
+	"""Everything the holiday rule (decide_holiday_by_neighbours) needs beyond
+	what payroll already fetches, per employee.
+
+	Per employee:
+	  paid_leave_dates  - paid leave in the period and QUALIFY_MARGIN_DAYS either
+	                      side (_fetch_paid_leave_dates)
+	  lwp_dates         - Leave Without Pay over the same window
+	  last_processed    - last submitted (non-false) attendance date, up to
+	                      QUALIFY_MARGIN_DAYS past to_date; a working day after
+	                      it is not processed yet
+	  date_of_joining   - no holiday before it is paid
+	  last_working_day  - no holiday after it is paid: the relieving date, but
+	                      only if the employee has worked no day after it (some
+	                      active employees carry an old relieving date)
+	"""
+	emp_ids = [e["employee"] for e in emps if e]
+	if not emp_ids:
+		return {}
+
+	margin = timedelta(days=QUALIFY_MARGIN_DAYS)
+	start, end = from_date - margin, to_date + margin
+	paid = _fetch_paid_leave_dates(emp_ids, start, end)
+	lwp = _fetch_lwp_leave_dates(emp_ids, start, end)
+
+	last_processed = dict(frappe.db.sql(
+		"""SELECT employee, MAX(attendance_date) FROM `tabAttendance`
+		   WHERE employee IN %(emps)s AND docstatus = 1
+		     AND COALESCE(false_attendance, 0) = 0
+		     AND attendance_date BETWEEN %(f)s AND %(t)s
+		   GROUP BY employee""",
+		{"emps": tuple(emp_ids), "f": from_date, "t": end}))
+
+	master = {
+		r.name: r for r in frappe.db.sql(
+			"""SELECT name, date_of_joining, relieving_date FROM `tabEmployee`
+			   WHERE name IN %s""", (tuple(emp_ids),), as_dict=True)
+	}
+	relieved = [e for e, r in master.items() if r.relieving_date and getdate(r.relieving_date) <= end]
+	worked_after = {}
+	if relieved:
+		worked_after = dict(frappe.db.sql(
+			"""SELECT a.employee, MAX(a.attendance_date) FROM `tabAttendance` a
+			   WHERE a.employee IN %(emps)s AND a.docstatus = 1
+			     AND a.status IN ('Present', 'Half Day')
+			     AND COALESCE(a.false_attendance, 0) = 0
+			   GROUP BY a.employee""",
+			{"emps": tuple(relieved)}))
+
+	out = {}
+	for emp in emp_ids:
+		m = master.get(emp) or frappe._dict()
+		last_working_day = None
+		if emp in relieved:
+			rd = getdate(m.relieving_date)
+			last_worked = worked_after.get(emp)
+			if not (last_worked and getdate(last_worked) > rd):
+				last_working_day = rd
+		lp = last_processed.get(emp)
+		out[emp] = {
+			"paid_leave_dates": paid.get(emp, set()),
+			"lwp_dates": lwp.get(emp, set()),
+			"last_processed": getdate(lp) if lp else None,
+			"date_of_joining": getdate(m.date_of_joining) if m.get("date_of_joining") else None,
+			"last_working_day": last_working_day,
+		}
+	return out
+
+
 # -----------------------------------------------------------------------------
 # Per-employee calculation
 # -----------------------------------------------------------------------------
@@ -1873,7 +2045,8 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
                         travelling_dates=None,
                         al_rule=False,
                         cl_credited_holidays=None,
-                        al_booked_dates=None):
+                        al_booked_dates=None,
+                        holiday_rule=None):
 	gross = flt(emp.get("gross_salary"))
 	basic = flt(emp.get("basic_salary"))
 	staff_type = emp.get("staff_type")
@@ -1952,6 +2125,17 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	half_day_dates = half_day_dates - full_leave_dates
 	short_leave_count = leaves.get("short_leave_count", 0)
 	approved_leaves_count = len(full_leave_dates)  # full-day only
+
+	# Holiday rule (utils/holiday_rule.py): every holiday is paid by
+	# decide_holiday_by_neighbours. Inside leave it is not a leave day (rule 3)
+	# — except for people with AL, whose AL keeps paying the leave with its
+	# holidays counted in (rule 4). ``holiday_rule`` is the context from
+	# _fetch_holiday_rule_context; without it Col H keeps the old window rule.
+	hr_ctx = holiday_rule or {}
+	has_al = bool(al_enabled or field_al_enabled or rule_al_enabled)
+	rule_holidays = set(holiday_dates) if hr_ctx else set()
+	# The full-day leave days CL / AL pay (Col M / N).
+	leave_days = full_leave_dates if has_al else (full_leave_dates - rule_holidays)
 
 	# "Present-ish" set for holiday qualification per observation #5
 	# (half day counts as present, both from attendance and approved half leave).
@@ -2106,15 +2290,8 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	# for having driven on their day off. The flat ₹700 (Col S) is compensation ON
 	# TOP of that day, not a substitute for it — the same reasoning as the
 	# non-Driver work-on-holiday CL credit above.
-	days_worked = non_holiday_present + qualified_holidays
-	if is_worker_site:
-		dw_explain = "Worker@Site: non-holiday present + qualifying holidays (OR rule)"
-	else:
-		dw_explain = "Non-(Worker@Site): non-holiday present + qualifying holidays (OR rule)"
-
-	# Each false attendance still deducts 2 days from days worked.
-	days_worked -= 2 * false_attendance_count
-	days_worked = max(days_worked, 0)
+	# days_worked itself is summed after Col M / N: under the holiday rule a
+	# holiday next to leave is paid if AL / CL paid that leave day.
 
 	# ---- Col K: Late deduction days -----------------------------------------
 	# K = approved-half-day-leaves / 2   (half-day LEAVE part; the only Half Day now)
@@ -2155,8 +2332,7 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	# Col L is for information only: it is not deducted from Payable Days. Every
 	# absent day is already unpaid because it is not in Days Worked (one day per
 	# absence).
-	absent_on_qualifying_holiday = len(absent_no_punch_dates & qualifying_holiday_dates)
-	absent_count = len(absent_no_punch_dates) - absent_on_qualifying_holiday
+	# (computed after Col M / N, against the holidays Col H pays)
 
 	# ---- Col M / N: Adjusted from CL / AL ------------------------------------
 	# CL comes from the standard "Casual Leave" allocation (passed in by the
@@ -2199,12 +2375,12 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	else:
 		effective_al = 0
 	# Leave Without Pay is never adjusted from CL — it was decided as unpaid.
-	adjusted_leaves = len(full_leave_dates - (lwp_dates or set()))
+	adjusted_leaves = len(leave_days - (lwp_dates or set()))
 
 	# AL pays ANY approved full-day leave — Leave Without Pay included. An
 	# AL-earning employee (Worker@Site, Field) never draws CL, so OTPL Leave books
 	# every one of their leave days as LWP; AL is the only thing that can pay them.
-	al_adjustable_leaves = len(full_leave_dates) if (al_enabled or field_al_enabled) else adjusted_leaves
+	al_adjustable_leaves = len(leave_days) if (al_enabled or field_al_enabled) else adjusted_leaves
 
 	# Col N: Adjusted from AL
 	if rule_al_enabled:
@@ -2215,10 +2391,10 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 		# booked as CL — that keeps the CL ledger and Col M in step — and AL pays
 		# every other full-day leave it can: its own booked days, plus LWP days,
 		# since AL earned during this period was not known at booking time.
-		cl_booked = (len(full_leave_dates - (lwp_dates or set()) - (al_booked_dates or set()))
+		cl_booked = (len(leave_days - (lwp_dates or set()) - (al_booked_dates or set()))
 		             if cl_adjustable else 0)
 		adj_cl = min(cl_booked, max(cl_available, 0))
-		adj_al = min(max(effective_al, 0), max(len(full_leave_dates) - adj_cl, 0))
+		adj_al = min(max(effective_al, 0), max(len(leave_days) - adj_cl, 0))
 		closing_al = effective_al - adj_al
 	elif al_enabled or field_al_enabled:
 		adj_al = (al_adjustable_leaves if effective_al >= al_adjustable_leaves
@@ -2250,6 +2426,59 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 			adj_cl = uncovered if cl_available > 0 else 0
 	else:
 		adj_cl = 0
+
+	# ---- Col H (cont.): holidays under the holiday rule ----------------------
+	# Judged on the last working day before and the first working day after. The
+	# old 3-working-day result above now only feeds AL earned (Col G).
+	paid_holiday_dates = {h for h in qualifying_holiday_dates if h not in rule_holidays}
+	holidays_not_decided = []
+	if rule_holidays:
+		# Leave days actually paid, given in DATE ORDER: CL pays its booked days,
+		# AL the rest it covers. A day so paid counts as paid leave in the test.
+		leave_paid = set()
+		if has_al:
+			if rule_al_enabled:
+				cl_set = leave_days - (lwp_dates or set()) - (al_booked_dates or set())
+				leave_paid |= set(sorted(cl_set)[:int(flt(adj_cl))])
+				leave_paid |= set(sorted(leave_days - cl_set)[:int(flt(adj_al))])
+			else:
+				leave_paid |= set(sorted(leave_days)[:int(flt(adj_al))])
+		good_dates = presentish_dates | set(hr_ctx.get("paid_leave_dates") or ()) | leave_paid
+		decided_dates = (good_dates | full_leave_dates | (lwp_dates or set())
+		                 | set(hr_ctx.get("lwp_dates") or ()))
+		last_processed = max(filter(None, [hr_ctx.get("last_processed"), holiday_cutoff]), default=None)
+
+		def _is_known(d):
+			# Days before the period were settled by earlier payrolls.
+			return (d < from_date or d in decided_dates
+			        or (last_processed is not None and d <= last_processed))
+
+		doj = hr_ctx.get("date_of_joining")
+		last_working_day = hr_ctx.get("last_working_day")
+		for h in sorted(rule_holidays):
+			if doj and h < doj:
+				continue
+			if last_working_day and h > last_working_day:
+				continue
+			if h in leave_days and (h in leave_paid or not has_al):
+				# AL already paid it as a leave day (rule 4). (Non-AL people
+				# never have a rule holiday among their leave days.)
+				continue
+			verdict = decide_holiday_by_neighbours(h, good_dates, _is_known, holidays_to_skip)
+			if verdict == "paid":
+				paid_holiday_dates.add(h)
+			elif verdict == "undecided":
+				holidays_not_decided.append(h)
+	qualified_holidays = len(paid_holiday_dates)
+
+	days_worked = non_holiday_present + qualified_holidays
+	# Each false attendance still deducts 2 days from days worked.
+	days_worked -= 2 * false_attendance_count
+	days_worked = max(days_worked, 0)
+
+	# Col L (see above): Absent-without-info days less the holidays Col H pays.
+	absent_on_qualifying_holiday = len(absent_no_punch_dates & paid_holiday_dates)
+	absent_count = len(absent_no_punch_dates) - absent_on_qualifying_holiday
 
 	# ---- Col O / P: Balances --------------------------------------------------
 	# CL earned by working a holiday during THIS period is added back here, the
@@ -2467,6 +2696,9 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 		# Col H component breakdown (surfaced in the calculation trace UI)
 		"non_holiday_present": non_holiday_present,
 		"qualified_holidays": qualified_holidays,
+		"paid_holiday_dates": ", ".join(d.strftime("%d-%b-%Y") for d in sorted(paid_holiday_dates)),
+		"holidays_not_decided": ", ".join(d.strftime("%d-%b-%Y") for d in holidays_not_decided),
+		"holiday_rule": 1 if hr_ctx else 0,
 		"work_on_holiday": flt(work_on_holiday, 2),
 		# Driver out-of-station working days (surfaced in the calculation trace UI)
 		"driver_out_of_station_days": driver_out_of_station_days,
@@ -2744,6 +2976,7 @@ def get_calculation_trace(doc, employee):
 	al_rule_emps = _fetch_al_rule_employees(emps_for_fetch, from_date)
 	cl_credited_map = _fetch_cl_credited_holidays(ids_for_fetch, from_date, to_date)
 	al_booked_map = _fetch_al_booked_dates(ids_for_fetch, from_date, to_date)
+	holiday_rule_map = _fetch_holiday_rule_context(emps_for_fetch, from_date, to_date)
 
 	att = att_map.get(employee, {})
 	leaves = leave_map.get(employee, {"full_leave_dates": set(), "half_leave_dates": set(), "short_leave_count": 0})
@@ -2782,6 +3015,7 @@ def get_calculation_trace(doc, employee):
 			al_rule=(parent_id in al_rule_emps),
 			cl_credited_holidays=cl_credited_map.get(parent_id, set()),
 			al_booked_dates=al_booked_map.get(parent_id, set()),
+			holiday_rule=holiday_rule_map.get(parent_id),
 		)
 		payable_days_override = parent_row["payable_days"]
 
@@ -2799,6 +3033,7 @@ def get_calculation_trace(doc, employee):
 		al_rule=(employee in al_rule_emps),
 		cl_credited_holidays=cl_credited_map.get(employee, set()),
 		al_booked_dates=al_booked_map.get(employee, set()),
+		holiday_rule=holiday_rule_map.get(employee),
 		payable_days_override=payable_days_override,
 		payable_days_source=parent_id,
 	)
@@ -2875,6 +3110,11 @@ def get_calculation_trace(doc, employee):
 
 	is_field_al = (staff_type == "Field")
 	is_rule_al = (row.get("al_mode") == "Business Line AL Rule")
+	# Holiday rule: for people without AL, holidays inside leave are not leave
+	# days (the same leave_days _calculate_employee pays from CL).
+	if row.get("holiday_rule") and not row.get("al_mode"):
+		full_leave_dates = full_leave_dates - holiday_dates
+		approved_full = len(full_leave_dates)
 	al_reason = []
 	if not is_worker_site:
 		al_reason.append("not Worker@Site")
@@ -3000,7 +3240,8 @@ def get_calculation_trace(doc, employee):
 				     "one per qualifying holiday WORKED (Present = 1, Half Day = 0.5), in place of the "
 				     "work-on-holiday CL; a holiday that already earned CL earns no AL"
 				     if is_rule_al else
-				     "one per qualifying holiday (same rule as Col H) not marked Leave / Absent"
+				     "one per qualifying holiday ({0}-working-day rule; Col H uses the holiday rule) "
+				     "not marked Leave / Absent".format(QUALIFY_WORKING_DAYS)
 				     if (is_field_al or al_eligible) else "0 (AL disabled)",
 				     (": " + row["al_generated_on"]) if row.get("al_generated_on") else "")),
 				("(H) Days Worked",
@@ -3028,7 +3269,22 @@ def get_calculation_trace(doc, employee):
 				 .format(qh=row["qualified_holidays"], th=len(holiday_dates),
 				         n=QUALIFY_WORKING_DAYS,
 				         cut=(max(processed_dates).strftime("%d-%b-%Y")
-				              if processed_dates else "(nothing processed)"))),
+				              if processed_dates else "(nothing processed)"))
+				 if not row.get("holiday_rule") else
+				 "{qh} of {th} holiday(s) paid{on}. Holiday rule: paid if the "
+				 "employee worked (Present / Half Day, or an approved half-day leave) or was on PAID "
+				 "leave (Casual Leave, or AL) on the LAST working day before it OR the FIRST working day "
+				 "after it, other holidays stepped over; unpaid only if absent / Leave Without Pay / not "
+				 "worked on BOTH. A holiday inside leave is judged the same way and is not a leave day — "
+				 "except for AL staff, whose AL pays the leave days in date order with holidays counted "
+				 "in; only a holiday the AL did not reach is judged. None before Date of Joining or after "
+				 "a real relieving date. (AL earned, Col G, still uses the old {n}-working-day rule.){nd}"
+				 .format(qh=row["qualified_holidays"], th=len(holiday_dates),
+				         on=(": " + row["paid_holiday_dates"]) if row.get("paid_holiday_dates") else "",
+				         n=QUALIFY_WORKING_DAYS,
+				         nd=("  NOT DECIDED (submit blocked until the working day after is "
+				             "processed): " + row["holidays_not_decided"])
+				            if row.get("holidays_not_decided") else "")),
 				("(I) Late + Early marks (drives the count rule)",
 				 "{tot} = Late Entry {le} + Early Exit {ee}  →  rule (half≥{h}, full≥{f}, +0.5 beyond {t}) = {lmv} day(s)"
 				 .format(tot=row.get("late_early_total", 0),
@@ -4250,6 +4506,12 @@ def _request_coverage_gaps(doc, posting_date):
 			flt(r.total_salary_due, 2) > 0
 			or flt(getattr(r, "extra_allowance", 0) or 0, 2) > 0)
 	}
+	if booked:
+		# Employees joining after the period are left off the requests on purpose.
+		for r in frappe.db.sql(
+				"SELECT name FROM `tabEmployee` WHERE name IN %s AND date_of_joining > %s",
+				(tuple(booked), getdate(doc.to_date))):
+			booked.pop(r[0], None)
 	if not booked:
 		return []
 

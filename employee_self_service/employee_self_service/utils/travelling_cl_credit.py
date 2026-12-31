@@ -110,11 +110,12 @@ def reevaluate_holiday_credits_for_range(employee, from_date, to_date):
 	if not holiday_list:
 		return
 
-	holidays = frappe.get_all(
+	# get_all(pluck=...) does not exist on this Frappe version.
+	holidays = [r[0] for r in frappe.get_all(
 		"Holiday",
 		filters={"parent": holiday_list, "holiday_date": ["between", [getdate(from_date), getdate(to_date)]]},
-		pluck="holiday_date",
-	)
+		fields=["holiday_date"], as_list=True,
+	)]
 	for d in holidays:
 		try:
 			if reevaluate_holiday_credit(employee, getdate(d)):

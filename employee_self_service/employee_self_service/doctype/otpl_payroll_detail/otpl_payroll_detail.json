@@ -15,6 +15,7 @@
   "basic_salary",
   "al_generated",
   "days_worked",
+  "holidays_not_decided",
   "late_count",
   "approved_half_days",
   "extra_late_half_days",
@@ -126,6 +127,13 @@
    "read_only": 1,
    "precision": "2",
    "columns": 1
+  },
+  {
+   "description": "Sundays / holidays that cannot be decided yet: the employee did not work (and was not on paid leave) on the working day before, and the working day after is not processed. Payroll cannot be submitted while this is filled; process that attendance and Calculate Salary again.",
+   "fieldname": "holidays_not_decided",
+   "fieldtype": "Small Text",
+   "label": "Holidays Not Decided",
+   "read_only": 1
   },
   {
    "fieldname": "work_on_holiday",
@@ -383,7 +391,7 @@
    "hidden": 1
   }
  ],
- "modified": "2026-12-01 12:00:00.000000",
+ "modified": "2026-12-31 12:00:00.000000",
  "modified_by": "Administrator",
  "module": "Employee Self Service",
  "name": "OTPL Payroll Detail",

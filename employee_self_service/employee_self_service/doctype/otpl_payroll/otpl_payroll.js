@@ -21,6 +21,9 @@ frappe.ui.form.on('OTPL Payroll', {
 			frm.add_custom_button(__('Get Employees'), () => fetch_employees(frm));
 			frm.add_custom_button(__('Calculate Salary'), () => calculate_salary(frm))
 				.addClass('btn-primary');
+			if (!frm.is_new()) {
+				frm.add_custom_button(__('Remove Late Joiners'), () => remove_late_joiners(frm));
+			}
 		}
 		frm.add_custom_button(__('View Calculation'), () => view_calculation(frm));
 
@@ -112,6 +115,23 @@ function refresh_days(frm) {
 		const days = frappe.datetime.get_diff(frm.doc.to_date, frm.doc.from_date) + 1;
 		frm.set_value('days_in_period', days);
 	}
+}
+
+function remove_late_joiners(frm) {
+	frm.call({
+		method: 'remove_joined_after_employees',
+		doc: frm.doc,
+		freeze: true,
+		callback(r) {
+			const removed = r.message || [];
+			frappe.msgprint(removed.length
+				? __('Removed {0} employee(s) joining after {1}: {2}',
+					[removed.length, frappe.datetime.str_to_user(frm.doc.to_date), removed.join(', ')])
+				: __('No employee on this payroll joins after {0}.',
+					[frappe.datetime.str_to_user(frm.doc.to_date)]));
+			frm.reload_doc();
+		},
+	});
 }
 
 function fetch_employees(frm) {
