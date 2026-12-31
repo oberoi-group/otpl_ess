@@ -117,7 +117,8 @@ def holiday_qualifies_for(employee, h):
 
 
 # --- Sundays and holidays next to leave and absent days (Amit, 23 Dec 2026) --
-# Always on (utils/holiday_rule.py). Col H no longer uses the 3-working-day
+# From 1 Jan 2027 (holiday_rule.RULE_START; earlier periods and holidays keep
+# the window rule). Col H no longer uses the 3-working-day
 # window above for holidays. Only the LAST working day before the
 # holiday and the FIRST working day after it count (other holidays stepped over):
 #   * paid   - worked (present-ish) OR on paid leave (CL, or AL) on either day;
@@ -1762,6 +1763,11 @@ def _fetch_paid_leave_dates(emp_ids, start, end):
 	return out
 
 
+def _rule_holidays(holiday_dates):
+	from employee_self_service.employee_self_service.utils.holiday_rule import rule_holidays
+	return rule_holidays(holiday_dates or ())
+
+
 def _fetch_holiday_rule_context(emps, from_date, to_date):
 	"""Everything the holiday rule (decide_holiday_by_neighbours) needs beyond
 	what payroll already fetches, per employee.
@@ -1778,8 +1784,14 @@ def _fetch_holiday_rule_context(emps, from_date, to_date):
 	                      only if the employee has worked no day after it (some
 	                      active employees carry an old relieving date)
 	"""
+	from employee_self_service.employee_self_service.utils.holiday_rule import RULE_START
+
 	emp_ids = [e["employee"] for e in emps if e]
 	if not emp_ids:
+		return {}
+	# Periods ending before the rule's start date keep the old window rule,
+	# even when calculated (or recalculated) later.
+	if getdate(to_date) < RULE_START:
 		return {}
 
 	margin = timedelta(days=QUALIFY_MARGIN_DAYS)
@@ -2132,7 +2144,8 @@ def _calculate_employee(emp, from_date, to_date, days_in_period,
 	# _fetch_holiday_rule_context; without it Col H keeps the old window rule.
 	hr_ctx = holiday_rule or {}
 	has_al = bool(al_enabled or field_al_enabled or rule_al_enabled)
-	rule_holidays = set(holiday_dates) if hr_ctx else set()
+	# Only holidays from RULE_START on; earlier ones keep the old window rule.
+	rule_holidays = _rule_holidays(holiday_dates) if hr_ctx else set()
 	# The full-day leave days CL / AL pay (Col M / N).
 	leave_days = full_leave_dates if has_al else (full_leave_dates - rule_holidays)
 
@@ -3143,7 +3156,7 @@ def get_calculation_trace(doc, employee):
 	# Holiday rule: for people without AL, holidays inside leave are not leave
 	# days (the same leave_days _calculate_employee pays from CL).
 	if row.get("holiday_rule") and not row.get("al_mode"):
-		full_leave_dates = full_leave_dates - holiday_dates
+		full_leave_dates = full_leave_dates - _rule_holidays(holiday_dates)
 		approved_full = len(full_leave_dates)
 	al_reason = []
 	if not is_worker_site:

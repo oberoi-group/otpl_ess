@@ -5,8 +5,11 @@
 Sundays and holidays next to leave and absent days (Amit, 23 December 2026)
 ==========================================================================
 
-Always on (no setting): it applies to every payroll calculated and every leave
-booked with this code. Submitted payrolls and leave already booked are not redone.
+Starts on RULE_START (1 January 2027): it applies to payrolls whose period
+ends on or after that date, and only to holidays / leave days from that date.
+A December 2026 (or earlier) payroll made or recalculated later, and leave days
+before that date, keep the old result (3-working-day window, holidays inside
+leave booked as leave). Submitted payrolls and leave already booked are not redone.
 
 1. A Sunday or qualified holiday is paid if the person worked, or was on paid
    leave, on the last working day before it OR on the first working day after it.
@@ -23,8 +26,23 @@ old 3-working-day function (otpl_payroll.holiday_window_qualifies).
 
 from __future__ import unicode_literals
 
+import datetime
+
 import frappe
 from frappe.utils import getdate
+
+# First day the rule applies to (holidays and leave days on or after it).
+RULE_START = datetime.date(2027, 1, 1)
+
+
+def rule_applies_to(d):
+	"""True if the holiday rule covers date ``d``."""
+	return bool(d) and getdate(d) >= RULE_START
+
+
+def rule_holidays(dates):
+	"""The dates in ``dates`` that the holiday rule covers."""
+	return {getdate(d) for d in dates if rule_applies_to(d)}
 
 
 def employee_holiday_dates(employee, from_date, to_date):
@@ -75,7 +93,10 @@ def employee_has_al(employee):
 
 def leave_holidays_to_skip(employee, from_date, to_date):
 	"""Holidays OTPL Leave must not book as leave for this employee between the
-	two dates: the employee's holidays, or an empty set if the employee has AL."""
-	if not employee or employee_has_al(employee):
+	two dates: the employee's holidays from RULE_START on, or an empty set if
+	the employee has AL. Holidays before RULE_START are booked as before."""
+	if not (employee and from_date and to_date) or getdate(to_date) < RULE_START:
 		return set()
-	return employee_holiday_dates(employee, from_date, to_date)
+	if employee_has_al(employee):
+		return set()
+	return rule_holidays(employee_holiday_dates(employee, max(getdate(from_date), RULE_START), to_date))

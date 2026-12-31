@@ -166,6 +166,14 @@ def validate_employee(user):
         raise frappe.AuthenticationError(frappe.response["message"])
 
 
+PHONE_READ_ONLY_LEAVE_FIELDS = (
+    "status",
+    "approved_from_date",
+    "approved_to_date",
+    "total_no_of_approved_days",
+)
+
+
 @frappe.whitelist()
 @ess_validate(methods=["POST"])
 def make_leave_application(*args, **kwargs):
@@ -186,6 +194,10 @@ def make_leave_application(*args, **kwargs):
                 approver=emp_data.get("leave_approver"),
             )
         )
+        # The approval belongs to the approver (approve_otpl_leave): a new leave
+        # always starts Pending, whatever the phone sends.
+        for field in PHONE_READ_ONLY_LEAVE_FIELDS:
+            kwargs.pop(field, None)
         leave_application_doc.update(kwargs)
         res = leave_application_doc.insert()
         gen_response(200, "Leave application successfully added!")
