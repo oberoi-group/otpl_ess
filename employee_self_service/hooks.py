@@ -158,7 +158,9 @@ doc_events = {
         "on_update": "employee_self_service.employee_self_service.utils.user_role_sync.sync_employee_fields_from_user_roles"
     },
     "Leave Application": {
-        "before_cancel": "employee_self_service.employee_self_service.doctype.otpl_leave.otpl_leave.validate_leave_application_cancel",
+        "before_insert": "employee_self_service.employee_self_service.utils.leave_application_guard.block_direct_creation",
+        "before_submit": "employee_self_service.employee_self_service.utils.leave_application_guard.block_direct_creation",
+        "before_cancel":"employee_self_service.employee_self_service.doctype.otpl_leave.otpl_leave.validate_leave_application_cancel",
         "on_submit": [
             "employee_self_service.employee_self_service.utils.travelling_cl_credit.on_leave_application_change",
             "employee_self_service.employee_self_service.utils.attendance_reminder.on_leave_application_change"

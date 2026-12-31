@@ -441,6 +441,8 @@ class OTPLLeave(Document):
 		# action. ERPNext creates Leave Ledger Entries without
 		# ignore_permissions, so an approver with no HR role would hit a
 		# PermissionError mid-approval — run it as the system user instead.
+		# The Leave Applications are still recorded in the approver's name.
+		self.flags.acting_user = frappe.session.user
 		with as_system_user():
 			self._process_update()
 
@@ -971,6 +973,12 @@ class OTPLLeave(Document):
 			leave_app.half_day_date = half_day_date
 
 		self._allow_ledger_only_allocation(leave_app)
+
+		# The only path allowed to create a Leave Application for a non-System
+		# Manager (utils/leave_application_guard). It is created in the name of
+		# whoever approved this OTPL Leave.
+		leave_app.flags.from_otpl_leave = True
+		leave_app.owner = self.flags.get("acting_user") or frappe.session.user
 
 		# Set by back-office corrections (OTPL Leave Restructure): the record is
 		# rebuilt silently, without ERPNext's leave status / approval emails.
