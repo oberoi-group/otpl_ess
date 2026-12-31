@@ -15,8 +15,11 @@ def gen_response(status, message, data=[]):
     frappe.response["data"] = data
 
 
-def exception_handler(e):
-    frappe.log_error(title="ESS Mobile App Error", message=frappe.get_traceback())
+def exception_handler(e, context=None):
+    message = frappe.get_traceback()
+    if context:
+        message = "Context:\n{0}\n\n{1}".format(context, message)
+    frappe.log_error(title="ESS Mobile App Error", message=message)
     if hasattr(e, "http_status_code"):
         return gen_response(e.http_status_code, cstr(e))
     else:
